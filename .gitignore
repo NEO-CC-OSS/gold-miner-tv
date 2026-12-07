@@ -1,0 +1,16 @@
+# build-manual.sh 的中间产物和成品 APK（本地构建，不入库）
+/build-manual/gen/
+/build-manual/classes/
+/build-manual/dex/
+/build-manual/compiled-res.zip
+/build-manual/base.apk
+/build-manual/aligned.apk
+*.apk
+*.idsig
+
+# 4399 黄金矿工游戏本体（版权文件，不入库）
+*.swf
+
+# 签名文件（build-manual.sh 没有时会自动生成新的 debug keystore）
+*.keystore
+*.jks
