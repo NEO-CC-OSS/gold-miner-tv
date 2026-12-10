@@ -42,25 +42,29 @@ import java.util.Map;
 import java.util.TimeZone;
 
 /**
- * 黄金矿工（4399 中文版 Flash 原版 + Ruffle 离线模拟）Android TV 入口。
+ * 黄金矿工（4399 中文版 Flash 原版 + swf2js 纯 JS 模拟）Android TV 入口。
  * 一键打开即是游戏，无登录、无额外菜单。
  * 遥控器：方向键移动焦点 / 游戏内操作，OK 确认 / 放钩，返回切回菜单。
  * 按钮坐标见 assets/buttons.json，可单独调，不用改代码。
  *
- * 资源加载：优先用内置的本机 HTTP 服务器（127.0.0.1 随机端口）提供 assets，
- * 页面 origin 是 http://127.0.0.1，fetch() / WebAssembly.instantiateStreaming()
- * 在任何 WebView 版本下都能正常工作；如果本机服务器起不来，再回退到
- * https 虚拟域 + shouldInterceptRequest（等价于 AndroidX WebViewAssetLoader，零依赖）。
- * 不走 file://，因为 Chromium 的 fetch() 不支持 file: scheme，Ruffle 加载
- * SWF/WASM 会失败。
+ * 资源加载：优先用内置的本机 HTTP 服务器（127.0.0.1 固定端口）提供 assets，
+ * 页面 origin 是 http://127.0.0.1，swf2js.load() 在任何 WebView 版本下都能
+ * 正常工作；如果本机服务器起不来，再回退到 https 虚拟域 +
+ * shouldInterceptRequest（等价于 AndroidX WebViewAssetLoader，零依赖）。
+ * 不走 file://，因为 Chromium 的 fetch() 不支持 file: scheme。
  *
- * 兼容性说明（荣耀智慧屏 OSCA-550A 黑屏根因）：
- * Ruffle 0.8.0 自带的 ruffle.js 用了 Chrome 80+ 的语法（?? / ?.），电视的旧版
- * WebView（HarmonyOS 1.0 / Android 9 时代内核）根本解析不了，整个脚本直接报
- * SyntaxError，Ruffle 起不来就是黑屏。修复：assets/ruffle.js 已用 esbuild 转码
- * 到 ES2017，并在 index.html 里补了 globalThis / queueMicrotask /
- * Object.fromEntries 的垫片；同时页面加了启动状态条，任何一步失败都会把原因
- * 显示在屏幕上，不再静默黑屏。
+ * swf2js 替代 Ruffle/WASM 的原因：电视上冷启动 50 秒全是 wasm 编译时间；
+ * swf2js 是纯 JS（785KB），桌面 Chrome 实测加载 <1 秒。
+ *
+ * 关键设定——UA 覆盖（见 onCreate 里的 setUserAgentString）：
+ * swf2js 检测到 UA 含 "Android" 时把页面当触屏处理，根本不注册 window
+ * keydown 监听，导致遥控器按键进不了游戏（桌面实测：Android UA 下发
+ * keydown 无效、点空地不放钩，证据见 test-evidence/swf2js-tv-shell-1/
+ * test-a/）。改成桌面 Chrome 70 UA 后 swf2js 走鼠标+键盘分支：
+ * JS 发的 KeyboardEvent 能驱动游戏，真实触摸经 Chrome 兼容鼠标事件
+ * 也能点中 Flash 按钮（桌面实测 Test B）。代价：swf2js 内部
+ * isAndroid 相关的 workaround（alpha 混合检测、canvas 临时画布）
+ * 被跳过，电视 Mali/Chrome 70 上的实际渲染效果需电视实测确认。
  */
 public class MainActivity extends Activity {
     /** 虚拟资源域名：回退路径下页面 origin 变成 https://appassets.androidplatform.net/ */
@@ -90,7 +94,7 @@ public class MainActivity extends Activity {
         // 本游戏没有任何文本输入框；WebView 默认实现会返回一个非空连接，系统据此
         // 弹输入法。OK/开始/商店确定都会经 AndroidBridge.tap 向 WebView 注入一次
         // 真实触摸，WebView 一拿焦点输入法就出来。返回 null 从源头上杜绝。
-        // Ruffle 的键盘走 DOM key 事件，不走 InputConnection，不受影响。
+        // swf2js 的键盘走 window keydown 监听，不走 InputConnection，不受影响。
         // onCheckIsTextEditor 也要返回 false：框架靠它判断当前 View 是不是文本
         // 编辑器，WebView 默认返回 true，光靠 onCreateInputConnection 不够。
         webView = new WebView(this) {
@@ -125,7 +129,7 @@ public class MainActivity extends Activity {
         // 缺失功能；见 2026-12-06 调研报告 §4）。
         webView.setLayerType(View.LAYER_TYPE_HARDWARE, null);
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.KITKAT) {
-            WebView.setWebContentsDebuggingEnabled(true);
+            WebView.setWebContentsDebuggingEnabled(false);
         }
         webView.setWebChromeClient(new WebChromeClient() {
             @Override
@@ -136,7 +140,16 @@ public class MainActivity extends Activity {
         });
         WebSettings s = webView.getSettings();
         s.setJavaScriptEnabled(true);
-        // IndexedDB 必须开 DOM 存储，否则默认是关的；WASM 编译缓存就存在 IDB 里。
+        // UA 覆盖（强制，见类注释）：swf2js 只在 UA 不含 "Android" 时注册
+        // window keydown 监听。电视默认 UA 含 Android，swf2js 会走触屏分支，
+        // 遥控器按键全部失效。改成桌面 Chrome 70 UA（与电视 WebView 同代
+        // 内核，避免 swf2js 走现代 Chrome 专属分支）后，JS 发键和真实触摸
+        // 都能驱动游戏。桌面实测：Android UA 下按键全死（test-a），桌面 UA
+        // 下按键+点按全通（test-b / risk）。注意：这会跳过 swf2js 内部的
+        // isAndroid workaround（alpha 检测等），电视渲染效果待实测确认。
+        s.setUserAgentString("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                + "(KHTML, like Gecko) Chrome/70.0.3538.67 Safari/537.36");
+        // swf2js 版没有 IndexedDB wasm 缓存。DOM 存储保持开启（无害，页面其它逻辑可能依赖）。
         s.setDomStorageEnabled(true);
         s.setAllowFileAccess(true);
         s.setMediaPlaybackRequiresUserGesture(false);
@@ -160,12 +173,8 @@ public class MainActivity extends Activity {
                     InputStream is = getAssets().open(path);
                     Map<String, String> headers = new HashMap<>();
                     headers.put("Access-Control-Allow-Origin", "*");
-                    // 与 AssetServer 一致：让 wasm 响应可缓存（回退路径下同样受益）
-                    if (path.toLowerCase().endsWith(".wasm")) {
-                        headers.put("Cache-Control", "public, max-age=31536000, immutable");
-                    } else {
-                        headers.put("Cache-Control", "no-store");
-                    }
+                    // 与 AssetServer 一致：swf2js 版没有 wasm，全部 no-store。
+                    headers.put("Cache-Control", "no-store");
                     return new WebResourceResponse(guessMime(path), null, 200, "OK", headers, is);
                 } catch (IOException e) {
                     return new WebResourceResponse("text/plain", "utf-8", 404, "Not Found",
@@ -184,8 +193,8 @@ public class MainActivity extends Activity {
 
         // 版本查询串：WebView 的 HTTP 缓存存在应用数据目录里，覆盖安装 APK 也不会清。
         // 如果启动 URL 不变，装上新版本后可能仍跑缓存里的旧 index.html / game.swf。
-        // 用 versionName 当查询串，每次升级 URL 都变，必定重新取；非 wasm 资源同时
-        // 改成 no-store，双保险。
+        // 用 versionName 当查询串，每次升级 URL 都变，必定重新取；所有资源同时
+        // 走 no-store，双保险。
         String vn = "0";
         try {
             vn = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
@@ -195,8 +204,7 @@ public class MainActivity extends Activity {
 
         // 优先走本机 HTTP 服务器；起不来或自检不通时回退到虚拟域拦截。
         // 自检是网络 I/O，必须放后台线程做——放主线程会被系统抛
-        // NetworkOnMainThreadException，直接回退到虚拟域（之前因此一直
-        // 没走成 AssetServer，wasm 代码缓存也就一直没机会生效）。
+        // NetworkOnMainThreadException，直接回退到虚拟域。
         new Thread(new Runnable() {
             @Override public void run() {
                 String startUrl = ASSET_ORIGIN + "index.html" + versionQuery;
@@ -244,10 +252,10 @@ public class MainActivity extends Activity {
         }
     }
 
-    // ---- 输入法看门狗：Chromium 的 ImeAdapter 在 <ruffle-player> 拿到 DOM 焦点
-    // 被点按时，会直接调 showSoftInput 弹输入法，绕过 onCreateInputConnection /
+    // ---- 输入法看门狗：Chromium 的 ImeAdapter 在画布拿到 DOM 焦点被点按时，
+    // 可能直接调 showSoftInput 弹输入法，绕过 onCreateInputConnection /
     // onCheckIsTextEditor，也跑赢同步和延时 hide。游戏里没有任何文本输入，所以
-    // 最稳的兜底是每秒检查一次、弹出来就藏掉；JS 侧同时禁了 player 的焦点
+    // 最稳的兜底是每秒检查一次、弹出来就藏掉；JS 侧同时禁了画布的焦点
     // （见 index.html），两者配合。onResume 启动，onPause 停止。
     private android.os.Handler imeWatchdog;
     private final Runnable imeWatchdogTask = new Runnable() {
@@ -289,7 +297,7 @@ public class MainActivity extends Activity {
 
     /**
      * 极简本机 HTTP 服务器：只服务 APK assets 里的文件，零依赖。
-     * 每个连接一个线程；只处理 GET；Content-Length 齐全，wasm 用 application/wasm。
+     * 每个连接一个线程；只处理 GET；Content-Length 齐全。
      * 只绑 127.0.0.1，不对外暴露。
      */
     private class AssetServer {
@@ -297,9 +305,8 @@ public class MainActivity extends Activity {
         private Thread acceptThread;
 
         /** 绑定 127.0.0.1 并启动，返回端口号。
-         *  固定端口（被占时才回退随机端口）：origin 每次启动都一样，
-         *  IndexedDB 里的 WASM 编译缓存才能跨启动命中；随机端口每次换
-         *  origin，缓存就永远命中不了。 */
+         *  固定端口 8931（被占时才回退随机端口）：origin 每次启动都一样，
+         *  URL 稳定，页面缓存行为可预期。 */
         int start() throws IOException {
             serverSocket = new ServerSocket();
             serverSocket.setReuseAddress(true);
@@ -427,19 +434,11 @@ public class MainActivity extends Activity {
                     + "Content-Type: " + mime + "\r\n"
                     + "Content-Length: " + body.length + "\r\n"
                     + "Access-Control-Allow-Origin: *\r\n"
-                    /* Date / ETag 是让 Chrome 把响应写进磁盘 HTTP 缓存的必要条件：
-                       没有 Date，Chrome 66 的 Simple Cache 不会落盘（实测 app_webview
-                       下一直没有 Cache/ 目录，第二次启动必然重新下载并重新编译 wasm）。
-                       有了 Date + Cache-Control + ETag，响应才可能被缓存并带上代码缓存。 */
+                    /* Date / ETag 让响应头完整；swf2js 版没有 wasm 文件，所有资
+                       源都走 no-store（版本查询串 ?v= 保证升级后必取新文件）。 */
                     + "Date: " + httpDate(System.currentTimeMillis()) + "\r\n"
                     + (etag != null ? "ETag: " + etag + "\r\n" : "")
-                    /* wasm 走 WebAssembly.instantiateStreaming 时，Chrome 会把编译好的
-                       代码按 URL 存进磁盘上的代码缓存，下次打开直接反序列化，不用重编。
-                       前提是响应可缓存（Cache-Control）且 URL 稳定（固定端口 8931）。
-                       wasm 文件名自带构建 hash，内容变了 URL 也变，用 immutable 安全。 */
-                    + (mime.equals("application/wasm")
-                            ? "Cache-Control: public, max-age=31536000, immutable\r\n"
-                            : "Cache-Control: no-store\r\n")
+                    + "Cache-Control: no-store\r\n"
                     + "Connection: close\r\n\r\n";
             out.write(head.getBytes("UTF-8"));
             out.write(body);
@@ -465,6 +464,10 @@ public class MainActivity extends Activity {
             });
         }
 
+        // 2026-12-10 去掉假退出保活（E）：电视只有 2GB 内存，后台常驻约 300MB
+        // 会被系统频繁杀掉，保活基本无效，还多一套长按/双击返回交互。
+        // 恢复 1.6 的行为：退出即 finish()。swf2js 版没有 wasm，启动本来就快，
+        // 更不需要保活。
         @JavascriptInterface
         public void exit() {
             activity.runOnUiThread(new Runnable() {
@@ -476,7 +479,8 @@ public class MainActivity extends Activity {
         }
     }
 
-    /** 在 WebView 上注入一次真实的按下/抬起，Ruffle 只认真实指针事件。 */
+    /** 在 WebView 上注入一次真实的按下/抬起：swf2js 在桌面 UA 下认鼠标事件；
+     *  真实 MotionEvent 经 Chrome 转成兼容鼠标事件后能点中 Flash 按钮（桌面实测）。 */
     private void syntheticTap(float x, float y) {
         if (webView == null) return;
         long now = SystemClock.uptimeMillis();
@@ -493,7 +497,7 @@ public class MainActivity extends Activity {
         hideImeDelayed(2000);
     }
 
-    /** 按扩展名给 MIME，wasm 必须是 application/wasm 才能走 instantiateStreaming。 */
+    /** 按扩展名给 MIME。swf2js 版没有 wasm 文件，保留 .wasm 分支以防万一。 */
     private static String guessMime(String path) {
         String lower = path.toLowerCase();
         if (lower.endsWith(".html") || lower.endsWith(".htm")) return "text/html";

@@ -14,3 +14,6 @@
 # 签名文件（build-manual.sh 没有时会自动生成新的 debug keystore）
 *.keystore
 *.jks
+
+# WebAssembly（swf2js 路线不用 wasm；防止旧 Ruffle 产物混入）
+*.wasm

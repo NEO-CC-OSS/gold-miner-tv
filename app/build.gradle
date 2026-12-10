@@ -8,8 +8,8 @@ android {
         applicationId 'com.xuxiake.goldminer.tv'
         minSdk 21
         targetSdk 34
-        versionCode 7
-        versionName '1.6-webgl3-replay'
+        versionCode 12
+        versionName '1.3-ui-fix'
     }
 
     buildTypes {

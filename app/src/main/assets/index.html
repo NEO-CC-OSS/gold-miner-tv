@@ -6,1078 +6,662 @@
 <title>黄金矿工</title>
 <style>
   html, body { margin: 0; padding: 0; background: #000; width: 100%; height: 100%; overflow: hidden; }
-  /* 不用 inset（需要 Chrome 87+，电视 WebView 普遍更老） */
-  #game { position: fixed; top: 0; right: 0; bottom: 0; left: 0; }
-  /* 降分辨率容器：播放器内部按 640x360 CSS 渲染（DPR 2 → backing 1280x720），
-     再用 transform 放大 1.5 倍铺满 960x540 视口。transform 只影响视觉呈现，
-     不影响布局尺寸，stageToScreen 的换算（按 #game 满屏算）依然成立。 */
-  #stage-wrap { position: absolute; left: 0; top: 0; transform-origin: 0 0; }
-  #stage-wrap ruffle-player, #stage-wrap canvas { width: 100% !important; height: 100% !important; display: block; }
-  /* 焦点提示：醒目圆点（白芯 + 亮黄渐变 + 白描边 + 黑外环 + 脉动光晕） */
-  #focus-ring {
+  #status { position: fixed; left: 0; top: 0; z-index: 99; background: rgba(0,0,0,.7); color: #0f0; font: 14px monospace; padding: 4px 8px; }
+  /* 焦点提示：醒目圆点（白芯 + 亮黄渐变 + 白描边 + 黑外环 + 脉动光晕），与 Ruffle 版一致 */
+  #ring {
     position: fixed; display: none; pointer-events: none;
     width: 44px; height: 44px; border-radius: 50%;
     background: radial-gradient(circle at 50% 40%, #ffffff 0%, #ffe14d 45%, #ffb300 100%);
     border: 3px solid #ffffff;
-    box-shadow: 0 0 0 3px rgba(0,0,0,0.6), 0 0 22px 7px rgba(255,200,0,0.9);
+    box-shadow: 0 0 0 3px rgba(0,0,0,.6), 0 0 22px 7px rgba(255,200,0,.9);
     transform: translate(-50%, -50%);
-    z-index: 10;
+    z-index: 98;
     animation: focusPulse 1.4s ease-in-out infinite;
   }
   @keyframes focusPulse {
-    0%, 100% { transform: translate(-50%, -50%) scale(1);    box-shadow: 0 0 0 3px rgba(0,0,0,0.6), 0 0 18px 5px  rgba(255,200,0,0.85); }
-    50%      { transform: translate(-50%, -50%) scale(1.12); box-shadow: 0 0 0 3px rgba(0,0,0,0.6), 0 0 30px 12px rgba(255,210,20,1);   }
+    0%, 100% { transform: translate(-50%, -50%) scale(1);    box-shadow: 0 0 0 3px rgba(0,0,0,.6), 0 0 18px 5px  rgba(255,200,0,.85); }
+    50%      { transform: translate(-50%, -50%) scale(1.12); box-shadow: 0 0 0 3px rgba(0,0,0,.6), 0 0 30px 12px rgba(255,210,20,1);   }
   }
-  #hint {
-    position: fixed; left: 50%; bottom: 28px; transform: translateX(-50%);
-    background: rgba(0,0,0,0.72); color: #fff; font-size: 26px; line-height: 1.4;
-    padding: 10px 22px; border-radius: 12px; z-index: 11; display: none;
-    font-family: sans-serif; white-space: nowrap;
+  /* 方向键按了但无处可去（该画面只有一个按钮）时给个回弹，表示按键收到了 */
+  @keyframes ringBump {
+    0%   { transform: translate(-50%, -50%) scale(1);    }
+    40%  { transform: translate(-50%, -50%) scale(1.35); }
+    100% { transform: translate(-50%, -50%) scale(1);    }
   }
-  /* 启动状态条：页面加载即显示，游戏画面出来后由脚本隐藏 */
-  #boot-status {
-    position: fixed; left: 0; top: 0; right: 0; z-index: 9998;
-    background: rgba(0,0,0,0.85); color: #fff; font: 16px/1.5 monospace;
-    padding: 10px 16px; white-space: pre-wrap; display: block;
-  }
+  #ring.bump { animation: ringBump .18s ease-out; }
 </style>
-<script>
-/* 全局错误捕获：任何脚本错误都直接显示在屏幕上（黑屏排查用） */
-window.onerror = function (msg, src, line) {
-  try {
-    var d = document.createElement('div');
-    d.style.cssText = 'position:fixed;left:0;top:0;right:0;background:rgba(0,0,0,0.92);color:#ff5555;font:14px monospace;padding:12px;z-index:10000;white-space:pre-wrap;';
-    d.textContent = 'JS ERROR: ' + msg + '\n@ ' + (src || '') + ':' + line + '\nUA: ' + navigator.userAgent;
-    (document.body || document.documentElement).appendChild(d);
-  } catch (e) { }
-  return false;
-};
-/* 在 ruffle.js 之前 hook AudioContext，强制低延迟模式，减小音频滞后 */
-(function () {
-  var Orig = window.AudioContext || window.webkitAudioContext;
-  if (!Orig) return;
-  function Wrapped(opts) {
-    opts = opts || {};
-    if (opts.latencyHint === undefined) opts.latencyHint = 'interactive';
-    return new Orig(opts);
-  }
-  Wrapped.prototype = Orig.prototype;
-  window.AudioContext = Wrapped;
-  if (window.webkitAudioContext) window.webkitAudioContext = Wrapped;
-})();
-/* 旧版 WebView 兼容垫片（电视 WebView 可能是 Chrome 69~80 时代内核）：
-   ruffle.js 已转码到 ES2017，但它在运行时还会用到 globalThis / queueMicrotask /
-   Object.fromEntries 这几个较新的 API，这里先补上，不存在时才定义。 */
-(function () {
-  if (typeof window.globalThis === 'undefined') { window.globalThis = window; }
-  if (typeof window.queueMicrotask === 'undefined') {
-    window.queueMicrotask = function (fn) { Promise.resolve().then(fn); };
-  }
-  if (!Object.fromEntries) {
-    Object.fromEntries = function (iter) {
-      var o = {};
-      for (var i = 0; i < iter.length; i++) { o[iter[i][0]] = iter[i][1]; }
-      if (typeof iter[Symbol.iterator] === 'function' && !iter.length) {
-        var it = iter[Symbol.iterator](), step;
-        while (!(step = it.next()).done) { o[step.value[0]] = step.value[1]; }
-      }
-      return o;
-    };
-  }
-  /* Intl.Locale 是 Chrome 74+ 才有的 API；Ruffle 0.8.0 启动时用它判断文字方向
-     （new Intl.Locale(navigator.language)，随后只读 getTextInfo / textInfo，
-     旧内核上两者都不存在，直接返回 'ltr'）。这里给一个最小实现：只解析
-     BCP 47 语言标签，补齐 Ruffle 用到的 language / baseName / toString，
-     缺失时才定义，新内核不受影响。 */
-  if (typeof Intl !== 'undefined' && typeof Intl.Locale !== 'function') {
-    Intl.Locale = function (tag) {
-      var t = String(tag || 'en');
-      var parts = t.split('-');
-      this.language = parts[0] ? parts[0].toLowerCase() : 'en';
-      this.baseName = t;
-    };
-    Intl.Locale.prototype.toString = function () { return this.baseName; };
-  }
-  /* Path2D.addPath 垫片：Chrome 66 的 Path2D 没有 addPath（Chrome 71 才有），
-     而 Ruffle 的 canvas 渲染器靠它拼合路径，不补会在第一帧就 panic
-     （Uncaught TypeError: a(...).addPath is not a function @ ruffle.js:3533）。
-     实现：把 window.Path2D 换成记录版构造器——每次调用绘图方法时把命令
-     记下来；addPath 就把对方记录的命令（按给定的 DOMMatrix 变换后）
-     重放到目标路径上。记录的对象本身就是真正的 Path2D，
-     ctx.fill / stroke(path) 不受影响。Ruffle 只用到 moveTo / lineTo /
-     quadraticCurveTo / bezierCurveTo / rect / closePath 这几个方法
-     （ruffle.js 里没有 arc / arcTo / ellipse 的绑定），但这里也一并记录。 */
-  if (typeof Path2D !== 'undefined' && typeof Path2D.prototype.addPath !== 'function') {
-    (function () {
-      var OrigPath2D = Path2D;
-      var CMDS = new WeakMap();
-      var METHODS = ['moveTo', 'lineTo', 'quadraticCurveTo', 'bezierCurveTo', 'arc', 'arcTo', 'ellipse', 'rect', 'closePath'];
-      function wrap(p) {
-        if (!p || CMDS.has(p)) return p;
-        CMDS.set(p, []);
-        METHODS.forEach(function (m) {
-          var orig = p[m];
-          if (typeof orig !== 'function') return;
-          p[m] = function () {
-            var args = Array.prototype.slice.call(arguments);
-            var list = CMDS.get(p);
-            if (list) list.push([m, args]);
-            return orig.apply(p, args);
-          };
-        });
-        return p;
-      }
-      function xpt(m, x, y) { return [m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f]; }
-      function replay(target, src, matrix) {
-        var list = CMDS.get(src);
-        if (!list) return;
-        var hasM = matrix && typeof matrix.a === 'number' && typeof matrix.d === 'number';
-        for (var i = 0; i < list.length; i++) {
-          var m = list[i][0], a = list[i][1], p1, p2, p3, p4;
-          if (!hasM) { target[m].apply(target, a); continue; }
-          if (m === 'moveTo' || m === 'lineTo') {
-            p1 = xpt(matrix, a[0], a[1]); target[m](p1[0], p1[1]);
-          } else if (m === 'quadraticCurveTo') {
-            p1 = xpt(matrix, a[0], a[1]); p2 = xpt(matrix, a[2], a[3]);
-            target.quadraticCurveTo(p1[0], p1[1], p2[0], p2[1]);
-          } else if (m === 'bezierCurveTo') {
-            p1 = xpt(matrix, a[0], a[1]); p2 = xpt(matrix, a[2], a[3]); p3 = xpt(matrix, a[4], a[5]);
-            target.bezierCurveTo(p1[0], p1[1], p2[0], p2[1], p3[0], p3[1]);
-          } else if (m === 'rect') {
-            p1 = xpt(matrix, a[0], a[1]); p2 = xpt(matrix, a[0] + a[2], a[1]);
-            p3 = xpt(matrix, a[0] + a[2], a[1] + a[3]); p4 = xpt(matrix, a[0], a[1] + a[3]);
-            target.moveTo(p1[0], p1[1]); target.lineTo(p2[0], p2[1]);
-            target.lineTo(p3[0], p3[1]); target.lineTo(p4[0], p4[1]); target.closePath();
-          } else if (m === 'closePath') {
-            target.closePath();
-          } else {
-            /* arc / arcTo / ellipse：Ruffle 不用；有矩阵时近似为直接重放 */
-            target[m].apply(target, a);
-          }
-        }
-      }
-      OrigPath2D.prototype.addPath = function (path, matrix) {
-        replay(this, path, matrix);
-      };
-      function Path2DPolyfill(d) {
-        var p;
-        if (typeof d === 'string') { p = new OrigPath2D(d); }
-        else if (d && typeof d === 'object') { p = new OrigPath2D(d); }
-        else { p = new OrigPath2D(); }
-        p = wrap(p);
-        if (d && typeof d === 'object' && CMDS.get(d)) {
-          CMDS.set(p, CMDS.get(d).slice());
-        }
-        return p;
-      }
-      Path2DPolyfill.prototype = OrigPath2D.prototype;
-      window.Path2D = Path2DPolyfill;
-    })();
-  }
-  /* OffscreenCanvas 垫片：Chrome 69+ 才有，Ruffle 的渲染器会 new 它做离屏缓冲。
-     旧内核上用普通 <canvas> 代替（同样有 getContext('2d')、width/height，
-     可作为 drawImage 的源）；缺失时才定义。 */
-  if (typeof OffscreenCanvas === 'undefined') {
-    window.OffscreenCanvas = function (w, h) {
-      var c = document.createElement('canvas');
-      c.width = w; c.height = h;
-      return c;
-    };
-  }
-})();
-/* 启动状态条：页面一加载就显示，任何一步失败都会留一条看得见的原因，
-   不再出现“黑屏且没有任何反应”的情况。 */
-window.setBootStatus = function (msg, isError) {
-  try {
-    var d = document.getElementById('boot-status');
-    if (!d) {
-      d = document.createElement('div');
-      d.id = 'boot-status';
-      var parent = document.body || document.documentElement;
-      parent.appendChild(d);
-    }
-    d.style.display = 'block';
-    d.style.color = isError ? '#ff6666' : '#ffffff';
-    d.textContent = msg;
-  } catch (e) { }
-};
-</script>
-<script>
-/* WASM 编译缓存：把编译好的 WebAssembly.Module 存进 IndexedDB，第二次打开直接用。
-   电视内存小，WebView 自带的编译缓存总被杀；IndexedDB 落盘，进程被杀、缓存被清都不丢。
-   实现：不改 ruffle.js，在它加载前包一层 window.fetch + WebAssembly.instantiate /
-   instantiateStreaming——Ruffle 的 wasm 只走这两条路。任何一步失败都静默回退到
-   原来的直接编译流程，缓存坏了也绝不影响游戏打开。
-   注意：Ruffle 会把 fetch 到的 Response 包一层 new Response(stream) 再传给
-   instantiateStreaming，包过的 Response.url 是空的，所以 wasm 文件名要从
-   fetch 处记下来（lastWasmUrl）；文件名里自带构建 hash（UMWKJ7EM 等），
-   换版自动换键。wasm 文件本身换了内容时，把下面的 CACHE_VER 改一下即可。 */
-window.__bootT0 = Date.now();
-window.__wasmCache = { backend: 'unknown', last: 'idle', log: [] };
-(function () {
-  var CACHE_VER = 'v1';
-  var DB_NAME = 'goldminer-wasm-cache';
-  var STORE = 'modules';
-  function note(msg) {
-    try {
-      window.__wasmCache.last = msg;
-      window.__wasmCache.log.push(Math.round(Date.now() - window.__bootT0) + 'ms ' + msg);
-      if (window.__wasmCache.log.length > 40) window.__wasmCache.log.shift();
-      console.log('[WasmCache] ' + msg);
-    } catch (e) {}
-  }
-  if (typeof WebAssembly === 'undefined' || typeof indexedDB === 'undefined') {
-    window.__wasmCache.backend = 'unsupported';
-    return;
-  }
-  /* 记下最近一次 fetch 的 wasm 地址 */
-  var lastWasmUrl = null;
-  try {
-    var origFetch = window.fetch;
-    window.fetch = function (input, init) {
-      try {
-        var u = typeof input === 'string' ? input : (input && (input.url || input.href));
-        if (u && /\.wasm(\?|#|$)/i.test(u)) lastWasmUrl = String(u);
-      } catch (e) {}
-      return origFetch.apply(this, arguments);
-    };
-  } catch (e) {}
-  function keyFromUrl(url) {
-    try {
-      var u = String(url || '');
-      var name = u.slice(u.lastIndexOf('/') + 1).split('?')[0].split('#')[0];
-      if (/\.wasm$/i.test(name)) return CACHE_VER + ':' + name;
-    } catch (e) {}
-    return null;
-  }
-  function idbOpen() {
-    return new Promise(function (resolve, reject) {
-      var req;
-      try { req = indexedDB.open(DB_NAME, 1); } catch (e) { reject(e); return; }
-      req.onupgradeneeded = function () {
-        try { if (!req.result.objectStoreNames.contains(STORE)) req.result.createObjectStore(STORE); } catch (e) {}
-      };
-      req.onsuccess = function () { resolve(req.result); };
-      req.onerror = function () { reject(req.error || new Error('idb open failed')); };
-      req.onblocked = function () { reject(new Error('idb blocked')); };
-    });
-  }
-  function idbGet(db, key) {
-    return new Promise(function (resolve) {
-      try {
-        var req = db.transaction(STORE, 'readonly').objectStore(STORE).get(key);
-        req.onsuccess = function () { resolve(req.result || null); };
-        req.onerror = function () { resolve(null); };
-      } catch (e) { resolve(null); }
-    });
-  }
-  function idbPut(db, key, mod) {
-    return new Promise(function (resolve) {
-      try {
-        var tx = db.transaction(STORE, 'readwrite');
-        var req = tx.objectStore(STORE).put(mod, key);
-        req.onsuccess = function () { resolve(true); };
-        req.onerror = function () { resolve(false); };
-        tx.onabort = function () { resolve(false); };
-      } catch (e) { resolve(false); }
-    });
-  }
-  function sha256hex(buf) {
-    if (!window.crypto || !crypto.subtle || !crypto.subtle.digest) return Promise.resolve(null);
-    var bytes = null;
-    try {
-      if (buf instanceof ArrayBuffer) bytes = buf;
-      else if (buf && buf.buffer) bytes = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength);
-    } catch (e) {}
-    if (!bytes) return Promise.resolve(null);
-    return crypto.subtle.digest('SHA-256', bytes).then(function (d) {
-      var s = '', v = new Uint8Array(d), i;
-      for (i = 0; i < v.length; i++) s += ('0' + v[i].toString(16)).slice(-2);
-      return s;
-    }).catch(function () { return null; });
-  }
-  /* 小模块自检：验证当前内核能不能把 WebAssembly.Module 存进 IndexedDB。
-     只写诊断，不阻塞加载；结果在 window.__wasmCache.backend（'ok' / 'fail:原因'）。 */
-  (function selfTest() {
-    var mod;
-    try { mod = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0])); }
-    catch (e) { window.__wasmCache.backend = 'fail:compile:' + e; return; }
-    idbOpen().then(function (db) {
-      return idbPut(db, '__selftest__', mod).then(function (ok) {
-        if (!ok) { window.__wasmCache.backend = 'fail:put'; return; }
-        return idbGet(db, '__selftest__').then(function (back) {
-          if (back instanceof WebAssembly.Module) {
-            try { new WebAssembly.Instance(back, {}); window.__wasmCache.backend = 'ok'; }
-            catch (e) { window.__wasmCache.backend = 'fail:instantiate:' + e; }
-          } else { window.__wasmCache.backend = 'fail:roundtrip:' + (typeof back); }
-        });
-      });
-    }).catch(function (e) { window.__wasmCache.backend = 'fail:open:' + e; });
-  })();
-  /* 主路：instantiateStreaming（Ruffle 默认走这条） */
-  var origStreaming = WebAssembly.instantiateStreaming;
-  var origInstantiate = WebAssembly.instantiate;
-  if (typeof origStreaming === 'function') {
-    WebAssembly.instantiateStreaming = function (response, imports) {
-      var key = null;
-      try { key = (response && response.url) ? keyFromUrl(response.url) : keyFromUrl(lastWasmUrl); } catch (e) {}
-      /* 诊断：Response 有真实 URL 时 Chrome 才能按 URL 缓存编译结果；
-         url 为空说明 Ruffle 又把 Response 包了一层，代码缓存不会生效。 */
-      try { note('streaming url=' + (response && response.url ? response.url : '(empty)')); } catch (e) {}
-      if (!key) return origStreaming.call(WebAssembly, response, imports);
-      return idbOpen().then(function (db) {
-        return idbGet(db, key).then(function (mod) {
-          if (mod instanceof WebAssembly.Module) {
-            try {
-              var inst = new WebAssembly.Instance(mod, imports);
-              note('hit ' + key);
-              return { module: mod, instance: inst };
-            } catch (e) {
-              /* 缓存的模块实例化失败（比如导入不匹配）：当作未命中，走原流程重编 */
-              note('hit-bad-instantiate ' + key + ' ' + e);
-            }
-          }
-          note('miss ' + key);
-          return origStreaming.call(WebAssembly, response, imports).then(function (result) {
-            if (result && result.module) {
-              idbPut(db, key, result.module).then(function (ok) { note(ok ? 'stored ' + key : 'store-failed ' + key); });
-            }
-            return result;
-          });
-        });
-      }).catch(function () {
-        return origStreaming.call(WebAssembly, response, imports);
-      });
-    };
-  }
-  /* 兜底路：instantiate(ArrayBuffer)（流式失败、MIME 不对时 Ruffle 走这条）。
-     字节数组没有 URL，按内容 SHA-256 做键，同样可缓存。 */
-  WebAssembly.instantiate = function (bytes, imports) {
-    if (bytes instanceof WebAssembly.Module) return origInstantiate.call(WebAssembly, bytes, imports);
-    var isBuf = (typeof ArrayBuffer !== 'undefined') &&
-      (bytes instanceof ArrayBuffer || (typeof ArrayBuffer.isView === 'function' && ArrayBuffer.isView(bytes)));
-    if (!isBuf) return origInstantiate.call(WebAssembly, bytes, imports);
-    return sha256hex(bytes).then(function (hash) {
-      if (!hash) return origInstantiate.call(WebAssembly, bytes, imports);
-      var key = CACHE_VER + ':sha256:' + hash;
-      return idbOpen().then(function (db) {
-        return idbGet(db, key).then(function (mod) {
-          if (mod instanceof WebAssembly.Module) {
-            try {
-              var inst = new WebAssembly.Instance(mod, imports);
-              note('hit ' + key);
-              return { module: mod, instance: inst };
-            } catch (e) {
-              note('hit-bad-instantiate ' + key + ' ' + e);
-            }
-          }
-          note('miss ' + key);
-          return origInstantiate.call(WebAssembly, bytes, imports).then(function (result) {
-            if (result && result.module) {
-              idbPut(db, key, result.module).then(function (ok) { note(ok ? 'stored ' + key : 'store-failed ' + key); });
-            }
-            return result;
-          });
-        });
-      }).catch(function () { return origInstantiate.call(WebAssembly, bytes, imports); });
-    }).catch(function () { return origInstantiate.call(WebAssembly, bytes, imports); });
-  };
-})();
-</script>
-<script>
-/* 抓 Ruffle 的 "New Ruffle instance created … Used renderer: X" 日志：
-   这行在 WASM 实例化 + 渲染器创建完成时才打出来，是区分“还在编译 WASM”
-   和“渲染器建好了但画布出不来”的唯一信号。启动自检靠它决定要不要换
-   渲染器重建——没打出来之前一律只等、不重建：TCG 模拟器上编译要十几
-   分钟，电视上约 2 分钟，都比 180 秒长；按时间重建会把正常编译杀掉
-   （2026-12-07 实测：wgpu-webgl 刚起 3 分钟就被误判重建，连烧三个渲染器）。 */
-(function () {
-  window.__ruffleInstance = { created: false, at: 0, renderer: '' };
-  window.__wasmInitialized = { done: false, at: 0 };
-  window.__rendererWatchdogStart = 0;
-  var origLog = console.log.bind(console);
-  console.log = function () {
-    try {
-      var parts = [];
-      for (var i = 0; i < arguments.length; i++) parts.push(String(arguments[i]));
-      var s = parts.join(' ');
-      if (s.indexOf('New Ruffle instance created') !== -1) {
-        var m = /Used renderer:\s*([a-z0-9-]+)/i.exec(s);
-        window.__ruffleInstance.created = true;
-        window.__ruffleInstance.at = Date.now();
-        window.__ruffleInstance.renderer = m ? m[1] : '';
-        origLog('[GM] Ruffle instance created, renderer: ' + window.__ruffleInstance.renderer);
-      }
-      if (s.indexOf('Ruffle WASM module has been initialized') !== -1) {
-        window.__wasmInitialized.done = true;
-        window.__wasmInitialized.at = Date.now();
-        window.__rendererWatchdogStart = Date.now();
-        origLog('[GM] wasm initialized');
-      }
-    } catch (e) {}
-    return origLog.apply(console, arguments);
-  };
-  /* 未捕获的 Promise 拒绝兜底：wgpu 初始化失败时 Ruffle 内部回退盖不到，
-     报错以 Uncaught (in promise) 形式冒出来，player.load() 的 promise
-     一直挂起、catch 永远不触发（2026-12-07 模拟器实测：wgpu 30 在
-     Chrome 66 上调 ASTC 扩展的 getSupportedProfiles() 直接 TypeError，
-     旧内核的扩展对象根本没有这个方法）。画布还没出来时，任何未捕获拒绝
-     都按“当前渲染器死了”处理，换下一个重建；游戏已起来就别动它。 */
-  window.addEventListener('unhandledrejection', function (e) {
-    try {
-      if (window.__lastRebuildAt && Date.now() - window.__lastRebuildAt < 10000) return;
-      var p = document.querySelector('ruffle-player');
-      var c = p && p.shadowRoot ? p.shadowRoot.querySelector('canvas') : null;
-      if (c && c.width > 10 && c.height > 10) return;
-      try { console.log('[GM] unhandled rejection: ' + (e && e.reason)); } catch (err) {}
-      if (typeof window.__rebuildWithNextRenderer === 'function') {
-        window.__rebuildWithNextRenderer();
-      }
-    } catch (err) {}
-  });
-})();
-</script>
-<script src="ruffle.js"></script>
 </head>
 <body>
-<div id="boot-status">正在启动黄金矿工…</div>
-<div id="game"><div id="stage-wrap"></div></div>
-<div id="focus-ring"></div>
-<div id="hint"></div>
+<div id="status">黄金矿工 swf2js 版：正在加载…</div>
+<div id="ring"></div>
+<script src="swf2js.js"></script>
 <script>
 (function () {
+  // ============================================================
+  // 黄金矿工 swf2js 电视壳（1.1-swf2js-ui）。
+  // 模拟器：ienaga/swf2js 0.7.24，纯 JS + canvas 2D，替代 Ruffle/WASM
+  // （电视冷启动 50 秒全是 wasm 编译；swf2js 桌面实测加载 <1 秒）。
+  // 1.1 的 swf2js.js 是补丁版（SHA d644d724…，见 test-evidence/swf2js-
+  // hittest-3/patch.diff）：字符串路径 hitTest 经 getDisplayObject 解析
+  // 后做 AABB，每次返回真实结果；reset() 守卫（__asDepth 计数 + 延后
+  // 清空）修掉抓取时 handler 中途被清空变量导致的死循环。累计 87 次
+  // 真实抓取加分、0 卡死（hittest-3/4）。诊断 __hitLog 上限 2000 条、
+  // __guardStats 4 个计数器、每次 true 打一条 console 日志，均有界，
+  // 保留（电视上可经 logcat 看抓取/守卫状态）。
+  //
+  // 输入架构（桌面实测决定，见 test-evidence/swf2js-tv-shell-1/）：
+  // - swf2js 只在 UA 不含 "Android" 时注册 window keydown 监听。
+  //   MainActivity 已把 UA 覆盖成桌面 Chrome 70，所以遥控器按键能走
+  //   JS 发的 KeyboardEvent 进游戏（risk 测试已证实）。
+  // - 关内放钩/扔炸药只认键盘事件（ArrowDown/ArrowUp）；SWF 里没有
+  //   onMouseDown 放钩逻辑，点空地不放钩（Test B 已证实）。
+  // - Flash 按钮（开始/商店物品/下一关/重玩）走真实点按：
+  //   AndroidBridge.tap 注入真实触摸 → Chrome 兼容鼠标事件 →
+  //   swf2js mousedown（Test A / Test B 已证实）。
+  // - 商店每来一次物品组合和价格都随机：进入商店焦点模式时先像素
+  //   探测实际有货的槽位，只把有货的放进焦点列表。
+  // - 失败结算（169 帧）不走 SWF 内补丁（补丁要 ↓ 键，在 Android UA
+  //   下本就无效；本壳 UA 已覆盖，补丁其实可用，但点按更稳）：
+  //   像素检测到结算画面 → 焦点模式 → OK 点「重玩」回开始画面，
+  //   再 OK 点「开始」进第 1 关（两步，桌面实测 Test A/B 已证实）。
+  // - 诊断用的 getVar/setVar 只供测试读状态；产品逻辑绝不用
+  //   setVariable 买东西（买东西必须走真实点按钮）。
+  // JS 语法只用 ES2017 以内（电视 WebView 是 Chrome 70）。
+  // ============================================================
   var STAGE_W = 550, STAGE_H = 400;
-  var mode = 'focus';            // 'focus' 菜单焦点模式 | 'play' 游戏操作模式
-  var screens = [];              // 来自 buttons.json
-  var screenIndex = 0;           // 当前焦点画面组
-  var focusIndex = 0;            // 当前画面内的焦点序号
-  var config = null;
+  var t0 = performance.now();
+  var loaded = false, loadedAtMs = 0;
+  var mode = 'focus';            // 'play' | 'focus'
+  var screens = [];              // [{id,label,buttons:[{id,label,x,y,action}]}]
+  var screenIndex = 0, focusIndex = 0;
+  var shopItems = [];            // 本次商店实际有货的物品槽位下标（0..4）
+  var lastBackAt = 0;
+  var frames = 0, lastFpsAt = t0, fps = 0;
 
-  var ring = document.getElementById('focus-ring');
-  var hintEl = document.getElementById('hint');
-  var hintTimer = null;
-  function showHint(text, ms) {
-    hintEl.textContent = text;
-    hintEl.style.display = 'block';
-    clearTimeout(hintTimer);
-    hintTimer = setTimeout(function () { hintEl.style.display = 'none'; }, ms || 2500);
-  }
-
-  // ---- 降分辨率布局：播放器内部按视口的 2/3 渲染，再放大铺满全屏 ----
-  // Ruffle 的画布 backing = 播放器 CSS 尺寸 × devicePixelRatio。电视上视口
-  // 960x540 CSS、DPR 2，播放器 CSS 640x360 → backing 1280x720，比原来的
-  // 1920x1080 少 56% 像素（921,600 vs 2,073,600）。SCALE_DOWN 是动态算的：
-  // 任何视口 / DPR 下 backing 都是物理分辨率的 2/3（DPR 1 的 1920x1080
-  // 视口同样得到 1280x720）。transform 只放大视觉呈现，不改变布局尺寸，
-  // 所以 stageToScreen 按 #game 满屏换算依然成立；Ruffle 按画布 bounding
-  // rect 做点按映射，transform 前后一致（模拟器实测验证，见 README-FIX）。
-  var SCALE_DOWN = 1.5;
-  function layoutStage() {
-    var vw = window.innerWidth || 960, vh = window.innerHeight || 540;
-    var pw = vw / SCALE_DOWN, ph = vh / SCALE_DOWN;
-    var wrap = document.getElementById('stage-wrap');
-    if (!wrap) return;
-    wrap.style.width = pw + 'px';
-    wrap.style.height = ph + 'px';
-    wrap.style.transform = 'scale(' + SCALE_DOWN + ')';
-    wrap.style.left = ((vw - pw * SCALE_DOWN) / 2) + 'px';
-    wrap.style.top = ((vh - ph * SCALE_DOWN) / 2) + 'px';
-  }
-  layoutStage();
-
-  // ---- 让 WebGL 画布可随时读像素（商店检测的前提） ----
-  // 模拟器实测（webgl3 第一轮）：rAF 采样循环 5 分钟只拿到一份白样本，
-  // 之后缓存再也没更新过（cacheAgeMs 从 126 秒一路涨到 333 秒），商店
-  // 判定因此永远拿不到新鲜像素。根因是回调顺序：我们的 rAF 回调在页面
-  // 加载时就注册了，Ruffle 自己的渲染回调注册得晚，每帧都是我们的回调
-  // 先执行、Ruffle 后渲染——采样时 drawing buffer 还是上一帧合成后被清
-  // 空的状态，读到的永远是黑；只有渲染器重建那一瞬顺序被打乱才漏进来
-  // 一份白样本。setInterval 里直接读同样是黑（preserveDrawingBuffer
-  // 默认 false，帧间 buffer 不保留）。
-  // 补救：在 Ruffle 创建上下文之前 patch HTMLCanvasElement.getContext，
-  // 凡是创建 webgl/webgl2 上下文都强制 preserveDrawingBuffer:true，
-  // buffer 常驻，任何时候读像素都有效（rAF 循环和定时器直读都通）。
-  // 代价是每帧多一次 buffer 拷贝，720p 小游戏可忽略；2d 上下文原样放
-  // 行，canvas 渲染器不受影响；重复 getContext 返回同一对象，不会重复
-  // 创建。wgpu 的 getSupportedProfiles 崩溃与此无关，回退链照旧。
-  (function () {
-    var proto = window.HTMLCanvasElement && HTMLCanvasElement.prototype;
-    if (!proto || !proto.getContext) return;
-    var origGetContext = proto.getContext;
-    proto.getContext = function (type, attrs) {
-      if (type === 'webgl2' || type === 'webgl' || type === 'experimental-webgl') {
-        var merged = {};
-        if (attrs) {
-          for (var k in attrs) {
-            if (Object.prototype.hasOwnProperty.call(attrs, k)) merged[k] = attrs[k];
-          }
-        }
-        merged.preserveDrawingBuffer = true;
-        return origGetContext.call(this, type, merged);
-      }
-      return origGetContext.apply(this, arguments);
-    };
-  })();
-
-  // ---- Ruffle 启动 ----
-  function hideBootStatus() {
-    var b = document.getElementById('boot-status');
-    if (b) b.style.display = 'none';
-  }
-  if (!window.RufflePlayer) {
-    // ruffle.js 没解析出来（旧内核）或没加载到：直接报原因，不静默黑屏
-    window.setBootStatus('Ruffle 加载失败：ruffle.js 未能运行\n'
-      + '浏览器内核可能太旧。UA: ' + navigator.userAgent
-      + '\nWebAssembly: ' + (typeof WebAssembly !== 'undefined'), true);
-    return;
-  }
-  window.setBootStatus('Ruffle 已加载，正在启动播放器…\nUA: ' + navigator.userAgent);
-  var ruffle = window.RufflePlayer.newest();
-  var player = null;
-  /* 渲染器回退链：首选 wgpu-webgl（电视探针已确认 WebGL2 是真 Mali GPU）。
-     Ruffle 0.8.0 内部已有回退：web/src/builder.rs 里 wgpu-webgl 建失败会记
-     "Error creating wgpu webgl renderer"，再试 webgl，最后 canvas，load()
-     成功时 "Used renderer" 那行就是实际用的后端；ruffle.js 里有
-     reloadWithCanvasRenderer()，wasm 里也有同名导入（创建失败时回调 JS
-     用 canvas 重载）。所以正常情况下 load() 成功即代表回退已完成。
-     但 2026-12-07 模拟器实测发现一个内部回退盖不到的洞：wgpu 30 在创建
-     wgpu-webgl 适配器时，无条件调 WebGL 的 WEBGL_compressed_texture_astc
-     扩展的 getSupportedProfiles()（查 ASTC HDR 支持），旧内核的扩展对象
-     根本没有这个方法（Chrome 66 实测 typeof 为 undefined；该方法是
-     2023 年前后才随 ASTC HDR 进 Chromium 的，Chrome 70 同样没有），直接
-     抛 TypeError，以 Uncaught (in promise) 形式冒出来——load() 的 promise
-     一直挂起，catch 永远不触发，内部回退也不触发，游戏卡死在加载页。
-     下面这层 JS 兜底就是为这个洞准备的：unhandledrejection 监听（见页头）
-     + wasm 已初始化却 60 秒建不出实例就重建（见启动自检）。重建复用已编译
-     好的 wasm 模块，不用再等两分钟。 */
-  var RENDERER_TRIES = ['wgpu-webgl', 'webgl', 'canvas'];
-  var rendererTry = 0;
-  function startPlayer(renderer) {
-    if (rendererTry > 0) window.__rendererWatchdogStart = Date.now();
-    var wrap = document.getElementById('stage-wrap');
-    if (player && player.parentNode) player.parentNode.removeChild(player);
-    player = ruffle.createPlayer();
-    wrap.appendChild(player);
-    // ---- 输入法修复（根因层）：点按 canvas 会让 <ruffle-player> 拿到 DOM 焦点，
-    // Chromium 的 ImeAdapter 见到获得焦点的插件元素就调 showSoftInput 弹输入法，
-    // 这条路绕过 Android 框架的 onCreateInputConnection / onCheckIsTextEditor
-    // 检查，所以原生层拦不住。pointerdown / mousedown 上 preventDefault 可以
-    // 阻止点按默认拿到焦点；再加一道 focus 监听，万一还是拿到焦点就立刻 blur 掉。
-    // 游戏操作不靠 DOM 焦点（方向键走 tvKey，点按走 AndroidBridge.tap 的坐标，
-    // 放钩走 sendGameKey 直接 dispatchEvent），所以禁焦点不影响游戏。
-    // 注意：preventDefault 只取消默认动作（拿焦点），不阻止事件传播，Ruffle
-    // 自己的 pointerdown 监听照常收到点按。
-    player.addEventListener('pointerdown', function (e) { e.preventDefault(); }, true);
-    player.addEventListener('mousedown', function (e) { e.preventDefault(); }, true);
-    player.addEventListener('focus', function () { player.blur(); }, true);
-    player.config = {
-      autoplay: 'on',
-      unmuteOverlay: 'hidden',
-      logLevel: 'warn',
-      allowScriptAccess: false,
-      quality: 'low',
-      letterbox: 'on',
-      scale: 'showAll',
-      preferredRenderer: renderer
-    };
-    try { console.log('[GM] trying renderer: ' + renderer); } catch (e) {}
-    player.addEventListener('loadedmetadata', function () {
-      hideBootStatus();
-      showHint('菜单模式：方向键移动焦点，OK 确认', 3000);
-    });
-    player.load('game.swf' + window.location.search).catch(function (e) {
-      /* 任何 load 失败都换下一个渲染器重试：渲染器失败在旧内核上经常以
-         压缩过的 TypeError 形式冒出来（比如 getSupportedProfiles is not
-         a function），按错误文本猜是不是渲染器问题不可靠；重建本身很便宜
-         （wasm 已编译好），三个都试过后照样显示真正的失败原因。 */
-      if (rendererTry < RENDERER_TRIES.length - 1) {
-        rendererTry++;
-        try { console.log('[GM] load failed (' + e + '), retrying with ' + RENDERER_TRIES[rendererTry]); } catch (err) {}
-        // 注意：文案里不要出现“失败”二字，否则启动自检会以为已确诊而停表
-        window.setBootStatus('渲染器 ' + renderer + ' 未能启动，换 ' + RENDERER_TRIES[rendererTry] + ' 再试…', false);
-        startPlayer(RENDERER_TRIES[rendererTry]);
-        return;
-      }
-      showHint('游戏加载失败: ' + e, 8000);
-      window.setBootStatus('游戏加载失败: ' + e, true);
-    });
-  }
-  /* 供启动自检 / unhandledrejection 调用：换下一个渲染器重建，返回 true
-     表示已重建（自检重新计时），false 表示三个都试过了（自检显示诊断）。 */
-  window.__rebuildWithNextRenderer = function () {
-    if (rendererTry < RENDERER_TRIES.length - 1) {
-      rendererTry++;
-      window.__lastRebuildAt = Date.now();
-      try { console.log('[GM] no canvas after timeout, retrying with ' + RENDERER_TRIES[rendererTry]); } catch (e) {}
-      startPlayer(RENDERER_TRIES[rendererTry]);
-      return true;
-    }
-    return false;
+  function log(m) { try { console.log('[GM] ' + m); } catch (e) {} }
+  function setStatus(s) { try { var d = document.getElementById('status'); if (!d) return; d.textContent = s; d.style.display = 'block'; } catch (e) {} }
+  // 启动状态条：加载成功后自动收起，避免长期盖住左上角分数（错误信息会重新显示）
+  function hideStatus() { try { var d = document.getElementById('status'); if (d) d.style.display = 'none'; } catch (e) {} }
+  // 底部按键提示条已按用户要求去掉，保留空函数避免改动其它调用点
+  function setHint(s) { /* no-op */ }
+  window.onerror = function (msg, src, line) {
+    log('window.onerror: ' + msg + ' @' + src + ':' + line);
+    setStatus('页面错误: ' + msg);
   };
-  startPlayer(RENDERER_TRIES[0]);
+  log('shell build 2026-12-10c (dot ring + ring self-correct + no hint bar)');
 
-  // ---- 阻止鼠标悬停触发 SWF 的黑色气泡（商店价格提示与实价不符，直接不让它弹） ----
-  ['pointermove', 'mousemove'].forEach(function (type) {
-    document.getElementById('game').addEventListener(type, function (e) {
-      e.stopPropagation();
-    }, true);
-  });
-
-  // ---- 自动识别商店画面：采样右上「下一关」绿色按钮，命中就切焦点模式 ----
-  // Ruffle 0.8.0 把 canvas 放在 <ruffle-player> 的 shadow DOM 里，普通 querySelector 拿不到
-  function getRuffleCanvas() {
-    if (!player) return null;
-    if (player.shadowRoot) {
-      var c = player.shadowRoot.querySelector('canvas');
-      if (c) return c;
+  // ---- FPS 计数（诊断用） ----
+  var lastRingAt = 0;
+  function raf() {
+    frames++;
+    var now = performance.now();
+    if (now - lastFpsAt >= 5000) {
+      fps = Math.round(frames * 1000 / (now - lastFpsAt));
+      log('fps(last 5s)=' + fps + ' totalFrames=' + frames);
+      frames = 0; lastFpsAt = now;
     }
-    return player.querySelector ? player.querySelector('canvas') : null;
+    // 焦点圈每 250ms 重算一次位置：画布尺寸/位置在加载过程中会变，
+    // 只算一次会留下错误位置（电视上实测停在画面中央）。
+    if (mode === 'focus' && now - lastRingAt >= 250) {
+      lastRingAt = now;
+      drawRing();
+    }
+    requestAnimationFrame(raf);
   }
-  // 根因（2026-12-07 商店不进焦点模式）：旧版 isShopScreen 用
-  // canvas.getContext('2d') + getImageData 采样。canvas 渲染器下画布本身
-  // 就是 2d，没问题；但 webgl 渲染器下画布已经持有 WebGL 上下文，按 HTML
-  // 规范 getContext('2d') 直接返回 null，于是 isShopScreen 永远 false，
-  // mode 永远卡在 'play'——方向键全变成放钩/炸药（商店里无效），焦点圈
-  // 也不画，只有返回键（play 模式的双击退出）还通。电视实测症状与之一致。
-  // 补救分两层（2026-12-07 模拟器两轮实测）：
-  // (1) 主机制：文件靠前的 getContext patch 强制 preserveDrawingBuffer:
-  // true，buffer 常驻，定时器里直接读像素就有效，不再依赖帧时序。
-  // (2) 兜底：下面这个 rAF 采样循环继续保留——万一 patch 没生效（比如
-  // Ruffle 换了创建上下文的方式），循环仍可能在个别帧里读到有效像素。
-  // 注意：单靠 rAF 循环是不够的（第一轮实测：5 分钟只拿到一份白样本，
-  // 因我们的回调注册得早，每帧都先于 Ruffle 渲染执行，读到的总是合成后
-  // 被清空的 buffer）。canvas 渲染器下则继续用 getImageData（2d 画布
-  // 随时可读）。rAF 每帧都采，但只保留“非全黑”的最新一份；400ms 定时
-  // 器仍按旧节奏对最新样本做判定 + 两次命中防抖，判定阈值本身一字未动。
+  requestAnimationFrame(raf);
+  window.addEventListener('resize', function () { if (mode === 'focus') drawRing(); });
+
+  // ---- 画布几何 ----
+  function getCanvas() { return document.querySelector('canvas'); }
+  // 舞台坐标 -> 屏幕 CSS px。
+  // 不能直接用 canvas.getBoundingClientRect()：swf2js 给画布加了 CSS zoom（100/dpr%），
+  // 老内核（电视 WebView，Chrome 70 一档）的 rect 返回的是未缩放尺寸（正好 2 倍），
+  // 于是焦点圆点被算到屏幕正中、注入的点按也偏一倍。改成：
+  //   真实 CSS 尺寸 = 画布属性宽（backing px）/ devicePixelRatio
+  // 位置优先用舞台容器 div 的 rect（它没有 zoom），div 的 rect 尺寸和算出来的
+  // 尺寸对不上（同样受 zoom bug 影响）时，退回 swf2js 的布局规则：top 0、水平居中。
+  function stageToScreen(sx, sy) {
+    var cv = getCanvas();
+    if (!cv) return { x: 0, y: 0 };
+    var dpr = window.devicePixelRatio || 1;
+    var docEl = document.documentElement;
+    var vw = Math.max(docEl ? docEl.clientWidth : 0, window.innerWidth || 0);
+    var r = null;
+    try {
+      var box = cv.parentNode;
+      r = (box && box.getBoundingClientRect) ? box.getBoundingClientRect() : cv.getBoundingClientRect();
+    } catch (e) { r = null; }
+    var w = cv.width / dpr, h = cv.height / dpr;
+    if (!(w > 1 && h > 1)) { w = r ? r.width : STAGE_W; h = r ? r.height : STAGE_H; }
+    var left, top;
+    if (r && Math.abs(r.width - w) <= 2 && Math.abs(r.height - h) <= 2) {
+      left = r.left; top = r.top;
+    } else {
+      left = (vw - w) / 2; top = 0;
+    }
+    var scale = Math.min(w / STAGE_W, h / STAGE_H);
+    return { x: left + (w - STAGE_W * scale) / 2 + sx * scale, y: top + (h - STAGE_H * scale) / 2 + sy * scale };
+  }
+  // 舞台坐标 -> 画布 backing 像素（getImageData 用）
+  function stageToBacking(sx, sy) {
+    var cv = getCanvas();
+    if (!cv) return { x: 0, y: 0 };
+    return { x: Math.floor((sx / STAGE_W) * cv.width), y: Math.floor((sy / STAGE_H) * cv.height) };
+  }
+  function samplePx(sx, sy) {
+    try {
+      var cv = getCanvas();
+      if (!cv) return null;
+      var ctx = cv.getContext('2d');
+      if (!ctx) return null;
+      var p = stageToBacking(sx, sy);
+      if (p.x < 0 || p.y < 0 || p.x >= cv.width || p.y >= cv.height) return null;
+      var d = ctx.getImageData(p.x, p.y, 1, 1).data;
+      return [d[0], d[1], d[2]];
+    } catch (e) { return null; }
+  }
+  function dist(a, b) {
+    var dr = a[0] - b[0], dg = a[1] - b[1], db = a[2] - b[2];
+    return Math.sqrt(dr * dr + dg * dg + db * db);
+  }
+  function isWhite(px) { return px && px[0] > 220 && px[1] > 220 && px[2] > 220; }
+  function isGreenBtn(px) { return px && px[1] > 90 && px[0] < 120 && px[2] < 120; }
+  function isBlueBtn(px) { return px && px[2] > 180 && px[0] < 80 && px[1] > 120 && px[1] < 210; }
+  function isYellowDlg(px) { return px && px[0] > 230 && px[1] > 190 && px[2] < 80; }
+
+  // ---- 画面检测（相对坐标，相对 550x400 舞台） ----
+  // 商店：白色对话气泡 3 点 + 绿色「下一关」按钮 2 点（Ruffle 版同款点位）
   var SHOP_WHITE_PTS = [[0.156, 0.278], [0.469, 0.333], [0.156, 0.389]];
   var SHOP_GREEN_PTS = [[0.724, 0.162], [0.802, 0.162]];
-  var shopSampleCache = null;   // { at: ms, px: [[r,g,b] x5] }
-  function readShopPixels() {
-    var c = getRuffleCanvas();
-    if (!c || !c.width || !c.height) return null;
-    var pts = SHOP_WHITE_PTS.concat(SHOP_GREEN_PTS);
-    var out = [];
+  // 失败结算：两个蓝色按钮各取两点（按钮内侧，避开黑色文字）+ 黄色对话框。
+  // 点位按 2026-12-10 壳测试 run 1 的结算截图实测：旧点 (138,346)/(387,346)
+  // 落在按钮外侧的金色面板上，检测从未命中。新点 4 个像素均为 (0,166,255)。
+  var SETTLE_BLUE_PTS = [[70, 347], [130, 347], [404, 347], [455, 347]];
+  var SETTLE_YELLOW_PT = [286, 148];
+  function checkShop() {
+    var whites = 0, greens = 0, px = [];
+    var i, p;
+    for (i = 0; i < SHOP_WHITE_PTS.length; i++) {
+      p = samplePx(SHOP_WHITE_PTS[i][0] * STAGE_W, SHOP_WHITE_PTS[i][1] * STAGE_H);
+      px.push(p);
+      if (isWhite(p)) whites++;
+    }
+    for (i = 0; i < SHOP_GREEN_PTS.length; i++) {
+      p = samplePx(SHOP_GREEN_PTS[i][0] * STAGE_W, SHOP_GREEN_PTS[i][1] * STAGE_H);
+      px.push(p);
+      if (isGreenBtn(p)) greens++;
+    }
+    return { hit: whites >= 2 && greens >= 1, whites: whites, greens: greens, px: px };
+  }
+  function checkSettlement() {
+    var blues = 0, px = [];
+    var i, p;
+    for (i = 0; i < SETTLE_BLUE_PTS.length; i++) {
+      p = samplePx(SETTLE_BLUE_PTS[i][0], SETTLE_BLUE_PTS[i][1]);
+      px.push(p);
+      if (isBlueBtn(p)) blues++;
+    }
+    p = samplePx(SETTLE_YELLOW_PT[0], SETTLE_YELLOW_PT[1]);
+    px.push(p);
+    var yellow = isYellowDlg(p);
+    return { hit: blues >= 3 && yellow, blues: blues, yellow: yellow, px: px };
+  }
+
+  // ---- 商店有货探测 ----
+  // 商店物品每来一次随机组合：对 5 个槽位各取 5x5 网格（步长 8 舞台像素，
+  // 覆盖 ±16），与两处木墙参考色比色，最大色差 > 阈值判为有货。
+  // 炸药是细斜条且落点会抖动，旧的十字采样（±6）会整体错过；
+  // 新网格按 run 1 商店截图实测：有货槽位色差 >=139，空槽位 <=21，
+  // 阈值 50 干净分开（步长 10 会打到木墙竖缝，空槽位冲到 72，禁用）。
+  var SHOP_ITEM_SLOTS = [[47, 244], [125, 241], [195, 244], [268, 248], [329, 248]];
+  var SHOP_BG_REFS = [[85, 244], [160, 244]];
+  var SHOP_ITEM_THRESHOLD = 50;
+  function probeShopItems() {
+    var refs = [], i, j, p, present = [], detail = [];
+    for (i = 0; i < SHOP_BG_REFS.length; i++) {
+      p = samplePx(SHOP_BG_REFS[i][0], SHOP_BG_REFS[i][1]);
+      if (p) refs.push(p);
+    }
+    if (!refs.length) { log('probeShopItems: no bg refs, fallback to all 5'); return [0, 1, 2, 3, 4]; }
+    var bg = [0, 0, 0];
+    for (i = 0; i < refs.length; i++) { bg[0] += refs[i][0]; bg[1] += refs[i][1]; bg[2] += refs[i][2]; }
+    bg = [Math.round(bg[0] / refs.length), Math.round(bg[1] / refs.length), Math.round(bg[2] / refs.length)];
+    var offs = [];
+    var dx, dy;
+    for (dx = -16; dx <= 16; dx += 8) {
+      for (dy = -16; dy <= 16; dy += 8) { offs.push([dx, dy]); }
+    }
+    for (i = 0; i < SHOP_ITEM_SLOTS.length; i++) {
+      var maxd = 0;
+      for (j = 0; j < offs.length; j++) {
+        p = samplePx(SHOP_ITEM_SLOTS[i][0] + offs[j][0], SHOP_ITEM_SLOTS[i][1] + offs[j][1]);
+        if (p) maxd = Math.max(maxd, dist(p, bg));
+      }
+      detail.push({ slot: i, maxDist: Math.round(maxd), present: maxd > SHOP_ITEM_THRESHOLD });
+      if (maxd > SHOP_ITEM_THRESHOLD) present.push(i);
+    }
+    log('probeShopItems bg=' + JSON.stringify(bg) + ' detail=' + JSON.stringify(detail));
+    if (!present.length) { log('probeShopItems: none found, fallback to all 5'); return [0, 1, 2, 3, 4]; }
+    return present;
+  }
+
+  // ---- 按钮配置 ----
+  var FALLBACK_SCREENS = [
+    { id: 'start', label: '开始画面', buttons: [
+      { id: 'start_game', label: '开始游戏', x: 99, y: 107, action: 'start_game' } ] },
+    { id: 'shop', label: '商店', buttons: [
+      { id: 'shop_item_1', label: '炸药', x: 47, y: 244, action: 'click' },
+      { id: 'shop_item_2', label: '金瓶', x: 125, y: 241, action: 'click' },
+      { id: 'shop_item_3', label: '四叶草', x: 195, y: 244, action: 'click' },
+      { id: 'shop_item_4', label: '石头收藏书', x: 268, y: 248, action: 'click' },
+      { id: 'shop_item_5', label: '酒', x: 329, y: 248, action: 'click' },
+      { id: 'shop_next', label: '下一关', x: 462, y: 74, action: 'start_game' } ] },
+    { id: 'game_over', label: '游戏结束', buttons: [
+      { id: 'play_again', label: '再玩一次', x: 99, y: 346, action: 'goto_screen:start' } ] }
+  ];
+  screens = FALLBACK_SCREENS;
+  function loadButtons() {
     try {
-      var gl = null;
-      try { gl = c.getContext('webgl2') || c.getContext('webgl'); } catch (e) {}
-      if (gl) {
-        // 同一 context 反复 getContext 返回同一个对象，不会新建；WebGL
-        // 原点在左下角，y 要翻转。
-        var buf = new Uint8Array(4);
-        for (var i = 0; i < pts.length; i++) {
-          var x = Math.round(c.width * pts[i][0]);
-          var y = Math.round(c.height * pts[i][1]);
-          gl.readPixels(x, c.height - 1 - y, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, buf);
-          out.push([buf[0], buf[1], buf[2]]);
+      fetch('buttons.json').then(function (r) {
+        if (!r.ok) { log('buttons.json HTTP ' + r.status + ', using fallback'); return; }
+        return r.json();
+      }).then(function (j) {
+        if (j && j.screens && j.screens.length) {
+          // 只用 start / shop / game_over 三组；level_clear 在本游戏里不存在
+          // （过关直接进商店），game_over 只保留 play_again 一个焦点。
+          var keep = [];
+          var i, k;
+          for (i = 0; i < j.screens.length; i++) {
+            var sc = j.screens[i];
+            if (sc.id === 'start' || sc.id === 'shop') keep.push(sc);
+            if (sc.id === 'game_over') {
+              var bs = [];
+              for (k = 0; k < sc.buttons.length; k++) {
+                if (sc.buttons[k].id === 'play_again') bs.push(sc.buttons[k]);
+              }
+              if (bs.length) keep.push({ id: 'game_over', label: sc.label || '游戏结束', buttons: bs });
+            }
+          }
+          if (keep.length === 3) { screens = keep; log('buttons.json loaded, 3 screens'); }
+          else { log('buttons.json screens incomplete (' + keep.length + '), keeping fallback'); }
+          drawRing();
         }
-        return out;
+      }).catch(function (e) { log('buttons.json fetch failed: ' + e + ', using fallback'); });
+    } catch (e) { log('loadButtons error: ' + e); }
+  }
+  function currentScreen() { return screens[screenIndex] || screens[0]; }
+  function focusButtons() {
+    var sc = currentScreen();
+    if (!sc) return [];
+    if (sc.id === 'shop') {
+      // 商店只显示探测到有货的物品 + 下一关
+      var list = [], i;
+      for (i = 0; i < shopItems.length; i++) {
+        var b = sc.buttons[shopItems[i]];
+        if (b) list.push(b);
       }
-      var ctx = c.getContext('2d');
-      if (!ctx) return null;
-      for (var j = 0; j < pts.length; j++) {
-        var d = ctx.getImageData(Math.round(c.width * pts[j][0]), Math.round(c.height * pts[j][1]), 1, 1).data;
-        out.push([d[0], d[1], d[2]]);
+      for (i = 0; i < sc.buttons.length; i++) {
+        if (sc.buttons[i].id === 'shop_next') list.push(sc.buttons[i]);
       }
-      return out;
-    } catch (e) { }
-    return null;
-  }
-  function shopPixelsAreBlank(px) {
-    if (!px) return true;
-    var sum = 0;
-    for (var i = 0; i < px.length; i++) sum += px[i][0] + px[i][1] + px[i][2];
-    return sum < 30;
-  }
-  function shopPredicate(px) {
-    if (!px) return false;
-    var whites = 0, greens = 0, i;
-    // 商店特征 1：白色对话框的纯白区域（避开文字行，实测商店=255,255,255 / 游戏=239,203,159）
-    for (i = 0; i < 3; i++) {
-      var d = px[i];
-      if (d[0] > 235 && d[1] > 235 && d[2] > 235) whites++;
+      return list;
     }
-    // 商店特征 2：右上绿色「下一关」按钮（实测商店=0,141,0 / 游戏=202,142,100）
-    for (i = 3; i < 5; i++) {
-      var g = px[i];
-      if (g[1] > 90 && g[0] < 110 && g[2] < 110) greens++;
-    }
-    return whites >= 2 && greens >= 1;
+    return sc.buttons;
   }
-  // rAF 采样循环：Ruffle 自己的 rAF 先注册先渲染，我们后注册后采样，同一
-  // 帧内读 buffer 有效。只攒样本、不改 mode，判定仍走 400ms 定时器。
-  (function shopSamplerLoop() {
-    try {
-      var s = readShopPixels();
-      if (s && !shopPixelsAreBlank(s)) shopSampleCache = { at: Date.now(), px: s };
-    } catch (e) {}
-    requestAnimationFrame(shopSamplerLoop);
-  })();
-  function isShopScreen() {
-    // 优先直接读一次（canvas 渲染器下随时可读；WebGL 下帧外多半读到黑，
-    // 那就用 rAF 攒下的最新好样本——商店画面静态，5 秒内的样本都有效）。
-    var s = readShopPixels();
-    if (shopPixelsAreBlank(s)) {
-      if (shopSampleCache && Date.now() - shopSampleCache.at < 5000) s = shopSampleCache.px;
-      else return false;
-    }
-    return shopPredicate(s);
-  }
-  // 防抖：连续 2 次命中（约 800ms）才认定进商店，避免单帧误判
-  var shopHitCount = 0;
-  setInterval(function () {
-    if (mode !== 'play') { shopHitCount = 0; return; }
-    if (isShopScreen()) {
-      shopHitCount++;
-      if (shopHitCount >= 2) {
-        shopHitCount = 0;
-        mode = 'focus';
-        screenIndex = 1;   // 商店组
-        focusIndex = 0;
-        drawRing();
-        showHint('商店：方向键选择，OK 购买 / 下一关', 3000);
-      }
-    } else {
-      shopHitCount = 0;
-    }
-  }, 400);
-
-  // ---- 坐标换算：SWF 舞台坐标 -> 屏幕像素 ----
-  function stageToScreen(x, y) {
-    var r = document.getElementById('game').getBoundingClientRect();
-    var scale = Math.min(r.width / STAGE_W, r.height / STAGE_H);
-    var dw = STAGE_W * scale, dh = STAGE_H * scale;
-    var ox = r.left + (r.width - dw) / 2, oy = r.top + (r.height - dh) / 2;
-    return { x: ox + x * scale, y: oy + y * scale, w: 90 * scale, h: 44 * scale };
-  }
-
-  // ---- 点按钮：优先交给原生层注入真实触摸（Ruffle 只认 isTrusted 指针事件） ----
-  // 注意：stageToScreen 给的是 CSS 像素，而原生 MotionEvent 要的是物理像素，
-  // 必须乘以 devicePixelRatio，否则在 dpr=2 的设备上点会落在目标的一半位置
-  // （本模拟器 dpr=2，实测不乘会点空；dpr=1 的设备上乘 1 等于没变）。
-  function clickAtStage(x, y) {
-    var p = stageToScreen(x, y);
-    var dpr = window.devicePixelRatio || 1;
-    if (window.AndroidBridge && typeof AndroidBridge.tap === 'function') {
-      AndroidBridge.tap(p.x * dpr, p.y * dpr);
-      return;
-    }
-    // 桌面浏览器调试兜底：合成指针/鼠标事件
-    var el = document.elementFromPoint(p.x, p.y) || player;
-    var base = { bubbles: true, cancelable: true, clientX: p.x, clientY: p.y, button: 0, buttons: 1, pointerId: 1, pointerType: 'mouse', isPrimary: true };
-    var down = Object.assign({}, base, { buttons: 1 });
-    var up = Object.assign({}, base, { buttons: 0 });
-    if (typeof PointerEvent === 'function') {
-      el.dispatchEvent(new PointerEvent('pointerdown', down));
-      el.dispatchEvent(new PointerEvent('pointerup', up));
-    }
-    el.dispatchEvent(new MouseEvent('mousedown', down));
-    el.dispatchEvent(new MouseEvent('mouseup', up));
-    el.dispatchEvent(new MouseEvent('click', up));
-  }
-
-  // ---- 让 Ruffle 接受键盘：Ruffle 0.8.0 只在内部 has_focus 为真时才处理
-  // window 上的 keydown/keyup（web/src/lib.rs 的 keydown 回调第一行就是
-  // if instance.has_focus）。has_focus 只由 host 上的 focusin 事件置真，
-  // 而 focusin 要求 shadow 里的 #container 真正获得 DOM 焦点——但 IME 修复
-  //（pointerdown/mousedown preventDefault + focus→blur）正好把这条路堵死
-  // 了：点按不会让容器聚焦（pointerdown 被 preventDefault 后连 mousedown
-  // 都不产生），就算聚焦了，focus 监听里的同步 blur 也会把 focusin 压掉
-  //（Chrome 66 实测：focus 里 blur 后 focusin 不再触发）。所以进游戏后
-  // has_focus 恒为 false，↓/OK 发的合成按键到 window 就被 Ruffle 丢弃，
-  // 钩子不放。注意这不是 webgl 才有的问题：IME 修复是两个版本共有的，canvas
-  // 版同样中招（用户在 IME 修复前玩的旧版 ↓ 是好的，修复后就没再按过 ↓）。
-  // 补救：在 player 上直接派发一个合成 focusin 事件——Ruffle 的 focusin
-  // 处理只看 relatedTarget 是否在 host 内，合成事件的 relatedTarget 为
-  // null，直接把 has_focus 置真；不改变 DOM 焦点，所以不触发输入法。
-  // 这是 Ruffle 自家集成测试认可的思路（programmatic focus），只是绕过了
-  // DOM 焦点这一步。
-  function ensureRuffleFocus() {
-    if (!player) return;
-    try {
-      var ev;
-      if (typeof FocusEvent === 'function') {
-        ev = new FocusEvent('focusin', { bubbles: true, cancelable: false, relatedTarget: null });
-      } else {
-        ev = document.createEvent('FocusEvent');
-        ev.initFocusEvent('focusin', true, false, window, 0, null);
-      }
-      player.dispatchEvent(ev);
-    } catch (e) {}
-  }
-
-  // ---- 向游戏派发键盘事件（放钩 / 炸药用） ----
-  function sendGameKey(key, code, keyCode) {
-    ensureRuffleFocus();
-    var target = player;
-    var down = new KeyboardEvent('keydown', { key: key, code: code, keyCode: keyCode, which: keyCode, bubbles: true, cancelable: true });
-    var up = new KeyboardEvent('keyup', { key: key, code: code, keyCode: keyCode, which: keyCode, bubbles: true, cancelable: true });
-    target.dispatchEvent(down);
-    window.dispatchEvent(down);
-    setTimeout(function () { target.dispatchEvent(up); window.dispatchEvent(up); }, 120);
-  }
-
-  // ---- 焦点模式 ----
-  function currentScreen() { return screens[screenIndex]; }
   function currentButton() {
-    var s = currentScreen();
-    return s && s.buttons.length ? s.buttons[focusIndex % s.buttons.length] : null;
+    var list = focusButtons();
+    if (!list.length) return null;
+    if (focusIndex < 0) focusIndex = 0;
+    if (focusIndex >= list.length) focusIndex = list.length - 1;
+    return list[focusIndex];
   }
+
+  // ---- 焦点圈 ----
   function drawRing() {
+    var ring = document.getElementById('ring');
+    if (!ring) return;
+    if (mode !== 'focus') { ring.style.display = 'none'; return; }
     var b = currentButton();
-    if (!b || mode !== 'focus') { ring.style.display = 'none'; return; }
+    if (!b) { ring.style.display = 'none'; return; }
+    // 画布还没创建/还没定尺寸时不算坐标（否则会画到错误位置）；raf 每 250ms 会再调一次
+    var cv = getCanvas();
+    if (!cv) { ring.style.display = 'none'; return; }
     var p = stageToScreen(b.x, b.y);
     ring.style.display = 'block';
-    ring.style.left = p.x + 'px';
-    ring.style.top = p.y + 'px';
+    ring.style.left = Math.round(p.x) + 'px';
+    ring.style.top = Math.round(p.y) + 'px';
   }
-  function moveFocus(dx, dy) {
-    var s = currentScreen();
-    if (!s || !s.buttons.length) return;
-    var n = s.buttons.length;
-    // 商店是特殊布局：下排 N 个商品 + 右上「下一关」
-    if (s.id === 'shop') {
-      var cur = s.buttons[focusIndex % n];
-      var isNext = cur && cur.id === 'shop_next';
-      var goods = n - 1;
-      if (dy < 0) {                                  // 上：任何位置都跳到「下一关」
-        focusIndex = n - 1;
-      } else if (dy > 0) {                           // 下：从「下一关」回到第一个商品
-        if (isNext) focusIndex = 0;
-      } else if (dx !== 0 && !isNext) {              // 左右：只在商品之间循环
-        focusIndex = ((focusIndex % goods) + dx + goods) % goods;
-      }
-      drawRing();
-      return;
+  // 方向键按了但没有别的按钮可去：让圆点弹一下，表示按键收到了
+  function bumpRing() {
+    var ring = document.getElementById('ring');
+    if (!ring) return;
+    try {
+      ring.classList.remove('bump');
+      void ring.offsetWidth;
+      ring.classList.add('bump');
+      setTimeout(function () { try { ring.classList.remove('bump'); } catch (e) {} }, 220);
+    } catch (e) {}
+  }
+  function setModeFocus(screenId) {
+    mode = 'focus';
+    var i;
+    for (i = 0; i < screens.length; i++) {
+      if (screens[i].id === screenId) { screenIndex = i; break; }
     }
-    if (dx !== 0) focusIndex = (focusIndex + dx + n) % n;
-    if (dy !== 0) focusIndex = (focusIndex + dy + n) % n;
+    focusIndex = 0;
     drawRing();
+    log('mode=focus screen=' + (currentScreen() && currentScreen().id));
+  }
+  function setModePlay() {
+    mode = 'play';
+    var ring = document.getElementById('ring');
+    if (ring) ring.style.display = 'none';
+    setHint('游戏中：OK / ↓ 放钩，↑ 扔炸药，返回键退出');
+    log('mode=play');
+  }
+
+  // ---- 点按与发键 ----
+  function clickAtStage(sx, sy) {
+    var p = stageToScreen(sx, sy);
+    log('clickAtStage stage(' + sx + ',' + sy + ') -> client(' + Math.round(p.x) + ',' + Math.round(p.y) + ')');
+    try {
+      if (window.AndroidBridge && window.AndroidBridge.tap) {
+        // MotionEvent 要物理像素，stageToScreen 给的是 CSS 像素，必须乘 dpr；
+        // dpr=2 时不乘会点到目标一半位置（另一 AI 在 API36 模拟器 density 320 上实测）。
+        var dpr = window.devicePixelRatio || 1;
+        window.AndroidBridge.tap(p.x * dpr, p.y * dpr);
+        return;
+      }
+    } catch (e) { log('AndroidBridge.tap failed: ' + e); }
+    // 桌面调试回退：直接给画布发合成鼠标事件（AndroidBridge 不存在时）
+    var cv = getCanvas();
+    if (cv) {
+      ['mousedown', 'mouseup', 'click'].forEach(function (t) {
+        var ev = new MouseEvent(t, { bubbles: true, cancelable: true, clientX: p.x, clientY: p.y, button: 0 });
+        cv.dispatchEvent(ev);
+      });
+    }
+  }
+  // 发一对 keydown/keyup。keyCode 必须写进 init（Chrome 里
+  // new KeyboardEvent 不写 keyCode 时 keyCode 是 0，游戏读不到）。
+  function sendGameKey(key, code, keyCode) {
+    try {
+      var down = new KeyboardEvent('keydown', { key: key, code: code, keyCode: keyCode, which: keyCode, bubbles: true, cancelable: true });
+      var up = new KeyboardEvent('keyup', { key: key, code: code, keyCode: keyCode, which: keyCode, bubbles: true, cancelable: true });
+      window.dispatchEvent(down);
+      document.dispatchEvent(down);
+      window.dispatchEvent(up);
+      document.dispatchEvent(up);
+      log('sendGameKey ' + key + ' keyCode=' + keyCode);
+    } catch (e) { log('sendGameKey error: ' + e); }
+  }
+
+  // ---- 焦点移动与确认 ----
+  function moveFocus(dir) {
+    var sc = currentScreen();
+    if (!sc) return;
+    var list = focusButtons();
+    if (!list.length) return;
+    var n = list.length;
+    var before = focusIndex;
+    if (sc.id === 'shop') {
+      // 商店布局：上键跳「下一关」（列表最后一项），下键回首件，
+      // 左右在商品间循环。
+      var nextIdx = n - 1;
+      if (dir === 'up') { focusIndex = nextIdx; }
+      else if (dir === 'down') { focusIndex = 0; }
+      else if (dir === 'left') { focusIndex = (focusIndex - 1 + n) % n; }
+      else if (dir === 'right') { focusIndex = (focusIndex + 1) % n; }
+    } else {
+      if (dir === 'left' || dir === 'up') { focusIndex = (focusIndex - 1 + n) % n; }
+      else { focusIndex = (focusIndex + 1) % n; }
+    }
+    drawRing();
+    if (focusIndex === before) bumpRing();
+    var b = currentButton();
+    log('moveFocus ' + dir + ' -> ' + (b ? b.label : '?') + ' (' + focusIndex + '/' + n + ')');
   }
   function confirmFocus() {
     var b = currentButton();
-    if (!b) return;
+    if (!b) { log('confirmFocus: no button'); return; }
+    log('confirmFocus ' + b.id + ' (' + b.label + ') action=' + b.action + ' @(' + b.x + ',' + b.y + ')');
+    if (b.action === 'goto_screen:start') {
+      clickAtStage(b.x, b.y);
+      // 重玩点完回开始画面：切回开始组焦点，等用户再 OK 开始
+      setTimeout(function () { setModeFocus('start'); }, 800);
+      return;
+    }
     clickAtStage(b.x, b.y);
     if (b.action === 'start_game') {
-      mode = 'play';
-      ring.style.display = 'none';
-      // 进关卡就把 Ruffle 的 has_focus 置真（见 ensureRuffleFocus），否则
-      // 之后按 ↓/OK 发的键会被 Ruffle 丢弃；sendGameKey 里每次发键前也会补。
-      ensureRuffleFocus();
-      showHint('游戏操作：OK/↓ 放钩，↑ 扔炸药，返回回菜单', 3000);
-    } else if (b.action && b.action.indexOf('goto_screen:') === 0) {
-      var id = b.action.split(':')[1];
-      for (var i = 0; i < screens.length; i++) {
-        if (screens[i].id === id) { screenIndex = i; focusIndex = 0; break; }
-      }
-      drawRing();
+      // 开始 / 下一关：进关内
+      setTimeout(function () {
+        setModePlay();
+        // 安全网：2.5 秒后如果还停在开始画面（frame 10），说明点按没生效
+        //（某些电视 WebView 的 dpr/缩放会让注入坐标偏移），退回焦点模式，
+        // 免得用户卡在没有焦点圈、按键全无效的状态里。
+        setTimeout(function () {
+          try {
+            var mc = window.__movie;
+            var f = mc && (typeof mc._currentframe !== 'undefined' ? mc._currentframe : null);
+            if (f === 10) {
+              log('start_game 未生效 (frame=10)，退回焦点模式');
+              setModeFocus('start');
+            }
+          } catch (e) {}
+        }, 2500);
+      }, 500);
     }
+    // action 'click'（买物品）：留在商店焦点模式，焦点不动
   }
   function cycleScreen() {
+    if (mode !== 'focus') return;
     screenIndex = (screenIndex + 1) % screens.length;
     focusIndex = 0;
+    // 切到商店组时也先探测一次有货槽位
+    if (currentScreen().id === 'shop') shopItems = probeShopItems();
     drawRing();
-    var s = currentScreen();
-    showHint('画面：' + (s ? s.label : '') + '（菜单键切换画面）', 2500);
+    log('cycleScreen -> ' + currentScreen().id);
   }
 
-  // ---- 退出游戏：调用 Android 原生 finish() ----
+  // ---- 退出 ----
   function exitApp() {
-    if (window.AndroidBridge && typeof AndroidBridge.exit === 'function') {
-      AndroidBridge.exit();
-    }
-  }
-
-  // ---- 双击返回退出（1.5 秒内连按两次） ----
-  function handleBackExit() {
-    var now = Date.now();
-    if (window.__lastBackAt && (now - window.__lastBackAt) < 1500) {
-      window.__lastBackAt = 0;
-      exitApp();
-    } else {
-      window.__lastBackAt = now;
-      showHint('再按一次返回退出游戏', 2000);
-    }
-  }
-
-  // ---- 供 Android 端调用的入口（方向键 / OK / 返回 / 菜单） ----
-  window.tvKey = function (action) {
-    if (action === 'cycle_screen') { if (mode === 'focus') cycleScreen(); return; }
-    if (action === 'back') {
-      if (mode === 'play') {
-        // 游戏进行中：双击返回退出
-        handleBackExit();
+    try {
+      if (window.AndroidBridge && window.AndroidBridge.exit) {
+        window.AndroidBridge.exit();
         return;
       }
-      if (screenIndex !== 0) {
-        // 商店/结算等画面组：画面仍是那个画面，切到开始组会让焦点飘到不匹配的位置，
-        // 所以这里直接走双击退出，不切组
-        handleBackExit();
-      } else {
-        // 开始画面组：单击返回即退出
-        exitApp();
+    } catch (e) { log('AndroidBridge.exit failed: ' + e); }
+    log('exitApp (no AndroidBridge, desktop no-op)');
+  }
+
+  // ---- 遥控入口：Java onKeyDown -> evaluateJavascript tvKey(...) ----
+  function tvKey(action) {
+    log('tvKey ' + action + ' mode=' + mode + ' screen=' + (currentScreen() && currentScreen().id));
+    if (mode === 'play') {
+      if (action === 'down' || action === 'ok') { sendGameKey('ArrowDown', 'ArrowDown', 40); return; }
+      if (action === 'up') { sendGameKey('ArrowUp', 'ArrowUp', 38); return; }
+      if (action === 'left' || action === 'right') { log('tvKey play: ' + action + ' ignored (no use in level)'); return; }
+      if (action === 'back') {
+        var now = Date.now();
+        if (now - lastBackAt < 1500) { exitApp(); }
+        else { lastBackAt = now; setHint('再按一次返回退出游戏'); }
+        return;
       }
       return;
     }
-    if (mode === 'play') {
-      if (action === 'down' || action === 'ok') sendGameKey('ArrowDown', 'ArrowDown', 40);
-      else if (action === 'up') sendGameKey('ArrowUp', 'ArrowUp', 38);
+    // focus mode
+    if (action === 'left') { moveFocus('left'); return; }
+    if (action === 'right') { moveFocus('right'); return; }
+    if (action === 'up') { moveFocus('up'); return; }
+    if (action === 'down') { moveFocus('down'); return; }
+    if (action === 'ok') { confirmFocus(); return; }
+    if (action === 'cycle_screen') { cycleScreen(); return; }
+    if (action === 'back') {
+      var now2 = Date.now();
+      if (currentScreen().id === 'start') { exitApp(); return; }
+      if (now2 - lastBackAt < 1500) { exitApp(); }
+      else { lastBackAt = now2; setHint('再按一次返回退出游戏'); }
       return;
     }
-    // focus 模式
-    if (action === 'left') moveFocus(-1, 0);
-    else if (action === 'right') moveFocus(1, 0);
-    else if (action === 'up') moveFocus(0, -1);
-    else if (action === 'down') moveFocus(0, 1);
-    else if (action === 'ok') confirmFocus();
-  };
+  }
+  window.tvKey = tvKey;
 
-  // ---- 调试探针（CDP / logcat 用）：mode 读当前模式；probeKey 合成一个
-  // ArrowDown 发到 window，Ruffle 接受（has_focus 真）时会 preventDefault，
-  // 返回 true；返回 false 说明按键被 Ruffle 丢弃。注意 probeKey 是一次真
-  // 的按键——在关卡里调用会真的放钩，只做诊断用。
-  window.__gm = {
-    mode: function () { return mode; },
-    probeKey: function () {
-      var e = new KeyboardEvent('keydown', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true, cancelable: true });
-      window.dispatchEvent(e);
-      var ok = e.defaultPrevented;
-      var u = new KeyboardEvent('keyup', { key: 'ArrowDown', code: 'ArrowDown', keyCode: 40, which: 40, bubbles: true, cancelable: true });
-      window.dispatchEvent(u);
-      return ok;
-    },
-    // 商店诊断：读采样缓存、当前模式/画面组、焦点圈位置、判定结果。
-    shop: function () {
-      var r = document.getElementById('focus-ring');
-      return {
-        mode: mode, screen: screenIndex, focus: focusIndex,
-        screenId: (screens[screenIndex] || {}).id || null,
-        cacheAgeMs: shopSampleCache ? Date.now() - shopSampleCache.at : -1,
-        cachePx: shopSampleCache ? shopSampleCache.px : null,
-        isShop: isShopScreen(),
-        ring: r ? { display: r.style.display, left: r.style.left, top: r.style.top } : null
-      };
-    },
-    // 商店判定单元检查：传 5 个 [r,g,b]（前 3 白点、后 2 绿点），返回判定结果。
-    shopTest: function (px) { return shopPredicate(px); },
-    // 模拟“打通关进商店”：强制切到商店 focus 模式并画圈（只做诊断用，
-    // 模拟器上正常玩到商店是不可能的，所以用这个验证圈的位置和点按）。
-    forceShop: function () {
-      mode = 'focus'; screenIndex = 1; focusIndex = 0; drawRing();
-      return { mode: mode, screen: screenIndex, focus: focusIndex };
-    }
-  };
-
-  // ---- 读按钮配置 ----
-  fetch('buttons.json' + window.location.search).then(function (r) { return r.json(); }).then(function (cfg) {
-    config = cfg;
-    screens = cfg.screens || [];
-    drawRing();
-  }).catch(function () {
-    screens = [{ id: 'start', label: '开始画面', buttons: [{ id: 'start_game', label: '开始游戏', x: 275, y: 300, action: 'start_game' }] }];
-    drawRing();
-  });
-
-  // 桌面调试：键盘也能用（只处理真实按键，避免和 sendGameKey 的合成事件互相递归）
+  // ---- 桌面调试：真实键盘（可信事件） ----
+  // 电视上 Java onKeyDown 会先拦截按键，页面根本收不到真实 DOM key 事件，
+  // 所以这条只在桌面调试时起作用。play 态下 ArrowDown/ArrowUp 直接放给
+  // swf2js 处理（不经 tvKey，避免一次按键发两次）；focus 态下由本壳接管，
+  // 并 stopPropagation 拦住，不让游戏也收到。非可信事件（sendGameKey 发的）
+  // 一律忽略，防止递归。
   window.addEventListener('keydown', function (e) {
     if (!e.isTrusted) return;
-    var map = { ArrowLeft: 'left', ArrowRight: 'right', ArrowUp: 'up', ArrowDown: 'down', Enter: 'ok' };
-    if (map[e.key]) { window.tvKey(map[e.key]); e.preventDefault(); }
-  });
-  window.addEventListener('resize', drawRing);
-  window.addEventListener('resize', layoutStage);
-})();
-</script>
-<script>
-/* 启动自检 + 加载提示：慢设备上 WASM 编译可能要几分钟，不能 4 秒就喊失败。
-   规则：180 秒内只在顶部状态条显示“正在加载，请稍等…（已等待 N 秒）”，
-   画布一出现就撤掉；超过 180 秒仍无画布，才显示全屏诊断（绿字）并停止计时。 */
-(function () {
-  var t0 = Date.now();
-  var FAIL_AFTER_MS = 180000;
-  var diagDiv = null;
-  var timer = null;
-  var canvasSeenAt = 0;
-  function elapsedSec() { return Math.floor((Date.now() - t0) / 1000); }
-  function cacheLine() {
-    try {
-      var c = window.__wasmCache;
-      if (!c) return 'wasm-cache: n/a';
-      return 'wasm-cache: backend=' + c.backend + ' last=' + c.last;
-    } catch (e) { return 'wasm-cache: n/a'; }
-  }
-  function hideAll() {
-    if (diagDiv) { diagDiv.parentNode.removeChild(diagDiv); diagDiv = null; }
-    if (timer) { clearInterval(timer); timer = null; }
-  }
-  function check() {
-    var p = document.querySelector('ruffle-player');
-    var c = p && p.shadowRoot ? p.shadowRoot.querySelector('canvas') : null;
-    if (c && c.width > 10 && c.height > 10) {
-      if (!canvasSeenAt) {
-        canvasSeenAt = Date.now();
-        try { console.log('[Boot] canvas appeared after ' + elapsedSec() + 's'); } catch (e) {}
-        if (window.__bootTiming) window.__bootTiming.canvasAtMs = canvasSeenAt - t0;
-      }
-      hideAll();
-      return;
+    var k = e.keyCode || e.which;
+    if (mode === 'focus') {
+      if (k === 37) { e.preventDefault(); e.stopPropagation(); tvKey('left'); }
+      else if (k === 39) { e.preventDefault(); e.stopPropagation(); tvKey('right'); }
+      else if (k === 38) { e.preventDefault(); e.stopPropagation(); tvKey('up'); }
+      else if (k === 40) { e.preventDefault(); e.stopPropagation(); tvKey('down'); }
+      else if (k === 13) { e.preventDefault(); e.stopPropagation(); tvKey('ok'); }
+    } else if (mode === 'play') {
+      if (k === 13) { e.preventDefault(); e.stopPropagation(); sendGameKey('ArrowDown', 'ArrowDown', 40); }
     }
-    /* 已有明确的失败文案时不再覆盖（比如游戏加载失败、Ruffle 加载失败） */
-    var b = document.getElementById('boot-status');
-    var bt = (b && b.textContent) || '';
-    if (bt.indexOf('失败') !== -1) { hideAll(); return; }
-    var inst = window.__ruffleInstance || { created: false, at: 0 };
-    var watchStart = window.__rendererWatchdogStart || 0;
-    /* 卡住判定（二选一）：(a) 实例已建好、60 秒还没画布；(b) wasm 已初始化、
-       实例 60 秒还没建好（渲染器创建卡死或崩了，load() 的 promise 挂起，
-       比如 wgpu 的 getSupportedProfiles TypeError）。wasm 还没初始化说明
-       仍在编译，再慢也要等——按时间重建会把正常编译杀掉（模拟器上编译
-       要十几分钟，电视上约 2 分钟）。 */
-    var stuck = false;
-    if (inst.created) {
-      stuck = (Date.now() - inst.at > 60000);
-    } else if (watchStart > 0) {
-      stuck = (Date.now() - watchStart > 60000);
-    }
-    if (stuck) {
-      if (typeof window.__rebuildWithNextRenderer === 'function' && window.__rebuildWithNextRenderer()) {
-        t0 = Date.now();
-        canvasSeenAt = 0;
-        window.__bootTiming.t0 = t0;
-        window.__bootTiming.canvasAtMs = 0;
-        window.__ruffleInstance = { created: false, at: 0, renderer: '' };
-        window.setBootStatus('渲染器建好了但画布出不来，已换渲染器重试…', false);
+  }, true);
+
+  // ---- 画面检测定时器（只在 play 态跑） ----
+  var shopHits = 0, settleHits = 0;
+  setInterval(function () {
+    if (!loaded || mode !== 'play') return;
+    var s = checkShop();
+    if (s.hit) {
+      shopHits++;
+      log('shop check hit ' + shopHits + '/2 whites=' + s.whites + ' greens=' + s.greens + ' px=' + JSON.stringify(s.px));
+      if (shopHits >= 2) {
+        shopHits = 0; settleHits = 0;
+        shopItems = probeShopItems();
+        log('shop detected, items in stock: ' + JSON.stringify(shopItems));
+        setModeFocus('shop');
         return;
       }
-      /* 三个渲染器都试过了：往下显示全屏诊断，不再重建（定时器继续跑，
-         画布万一后来出现仍会撤掉诊断）。 */
-    }
-    if (Date.now() - t0 < FAIL_AFTER_MS) {
-      window.setBootStatus('正在加载游戏，请稍等…（已等待 ' + elapsedSec() + ' 秒，首次启动编译较慢）\n' + cacheLine());
-      return;
-    }
-    var info = [
-      '加载超时 / LOAD TIMEOUT（已等待 ' + elapsedSec() + ' 秒）',
-      'ruffle-player: ' + (p ? 'yes' : 'no'),
-      'shadowRoot: ' + (p && p.shadowRoot ? 'yes' : 'no'),
-      'canvas: ' + (c ? (c.width + 'x' + c.height) : 'not found'),
-      'renderer: ' + ((window.__ruffleInstance && window.__ruffleInstance.renderer) || '(instance not created yet)'),
-      'RufflePlayer: ' + (typeof window.RufflePlayer),
-      'wasm: ' + (typeof WebAssembly !== 'undefined'),
-      'pointer: ' + (typeof PointerEvent !== 'undefined'),
-      'fetch: ' + (typeof fetch !== 'undefined'),
-      cacheLine(),
-      'UA: ' + navigator.userAgent
-    ].join('\n');
-    if (!diagDiv) {
-      diagDiv = document.createElement('div');
-      diagDiv.style.cssText = 'position:fixed;left:0;top:0;right:0;bottom:0;background:#000;color:#0f0;font:15px monospace;padding:24px;white-space:pre-wrap;z-index:9999;';
-      document.body.appendChild(diagDiv);
-    }
-    diagDiv.textContent = info;
+    } else { shopHits = 0; }
+    var st = checkSettlement();
+    if (st.hit) {
+      settleHits++;
+      log('settlement check hit ' + settleHits + '/2 blues=' + st.blues + ' yellow=' + st.yellow + ' px=' + JSON.stringify(st.px));
+      if (settleHits >= 2) {
+        shopHits = 0; settleHits = 0;
+        log('settlement detected');
+        setModeFocus('game_over');
+        return;
+      }
+    } else { settleHits = 0; }
+  }, 400);
+
+  // ---- 诊断接口（window.__gm） ----
+  window.__gm = {
+    mode: function () { return mode + '/' + (currentScreen() && currentScreen().id) + '/' + focusIndex + ' shopItems=' + JSON.stringify(shopItems); },
+    frame: function () {
+      try {
+        var mc = window.__movie;
+        if (!mc) return 'no movie yet';
+        var cf = (typeof mc._currentframe !== 'undefined') ? mc._currentframe
+          : (mc.getCurrentFrame ? mc.getCurrentFrame() : '?');
+        return 'currentFrame=' + cf;
+      } catch (e) { return 'frame error ' + e; }
+    },
+    stageInfo: function () {
+      try {
+        var cv = getCanvas();
+        if (!cv) return 'no canvas';
+        var r = cv.getBoundingClientRect();
+        return 'canvas backing=' + cv.width + 'x' + cv.height +
+          ' rect=' + Math.round(r.left) + ',' + Math.round(r.top) + ' ' +
+          Math.round(r.width) + 'x' + Math.round(r.height) +
+          ' viewport=' + window.innerWidth + 'x' + window.innerHeight +
+          ' dpr=' + window.devicePixelRatio;
+      } catch (e) { return 'stageInfo error ' + e; }
+    },
+    shop: function () { var s = checkShop(); return 'hit=' + s.hit + ' whites=' + s.whites + ' greens=' + s.greens + ' px=' + JSON.stringify(s.px); },
+    settlement: function () { var s = checkSettlement(); return 'hit=' + s.hit + ' blues=' + s.blues + ' yellow=' + s.yellow + ' px=' + JSON.stringify(s.px); },
+    shopItems: function () { return JSON.stringify(probeShopItems()); },
+    getVar: function (name) {
+      try {
+        var mc = window.__movie;
+        if (!mc || !mc.getVariable) return 'no movie/getVariable';
+        return String(mc.getVariable(name));
+      } catch (e) { return 'getVar error ' + e; }
+    },
+    // 诊断专用：测试进商店用。产品逻辑绝不用 setVariable 买东西。
+    setVar: function (name, value) {
+      try {
+        var mc = window.__movie;
+        if (!mc || !mc.setVariable) return 'no movie/setVariable';
+        mc.setVariable(name, value);
+        return 'set-ok';
+      } catch (e) { return 'setVar error ' + e; }
+    },
+    sendKey: function (key, code, keyCode) { sendGameKey(key, code, keyCode); return 'sent'; },
+    forceShop: function () { shopItems = probeShopItems(); setModeFocus('shop'); return 'forced'; },
+    forceSettlement: function () { setModeFocus('game_over'); return 'forced'; },
+    fps: function () { return fps; }
+  };
+  window.__shell = { get loaded() { return loaded; }, get loadedAtMs() { return loadedAtMs; } };
+
+  // ---- 加载游戏 ----
+  // swf2js 把 SWF 帧 1 的 fscommand("showmenu") 转成对页面全局
+  // <stageName>_DoFSCommand 的调用；没定义会 Uncaught ReferenceError，
+  // 整个加载直接 abort（2026-12-09 run 1 的教训）。先定义成空操作。
+  window.swf2js_0_DoFSCommand = function (command, args) {
+    log('DoFSCommand: ' + command + ' ' + args);
+  };
+
+  loadButtons();
+  log('page ready, calling swf2js.load');
+  var loadT0 = performance.now();
+  try {
+    // 不传固定宽高：swf2js 的 resize() 按 min(vw/550, vh/400) 等比适配；
+    // quality 'high' 保持 _devicePixelRatio = DPR，画布不溢出（桌面已验证）。
+    swf2js.load('game.swf', {
+      quality: 'high',
+      callback: function (mc) {
+        loadedAtMs = Math.round(performance.now() - loadT0);
+        loaded = true;
+        window.__movie = mc;
+        log('movie loaded callback after ' + loadedAtMs + 'ms, mc=' + (mc && mc.getName ? mc.getName() : mc));
+        log('stage: ' + window.__gm.stageInfo());
+        setStatus('已加载 ' + loadedAtMs + 'ms　方向键移动焦点，OK 开始');
+        setTimeout(hideStatus, 3000);
+        // 几何诊断（只进 logcat）：电视上如果圆点位置还是不对，这行能定位是哪一环
+        setTimeout(function () {
+          try {
+            var cv = getCanvas();
+            if (!cv) { log('geom: no canvas'); return; }
+            var dpr = window.devicePixelRatio || 1;
+            var r = cv.getBoundingClientRect();
+            var pr = cv.parentNode ? cv.parentNode.getBoundingClientRect() : null;
+            var p = stageToScreen(99, 107);
+            log('geom: innerW=' + window.innerWidth + 'x' + window.innerHeight + ' dpr=' + dpr
+              + ' canvasAttr=' + cv.width + 'x' + cv.height + ' derived=' + Math.round(cv.width / dpr) + 'x' + Math.round(cv.height / dpr)
+              + ' canvasRect=' + [r.left, r.top, r.width, r.height].map(Math.round).join(',')
+              + ' parentRect=' + (pr ? [pr.left, pr.top, pr.width, pr.height].map(Math.round).join(',') : 'n/a')
+              + ' ringAt=' + Math.round(p.x) + ',' + Math.round(p.y));
+          } catch (e) { log('geom error: ' + e); }
+        }, 2000);
+        // 画布焦点防护：画布拿焦点不触发输入法（无文本框），但以防万一，
+        // 拿到焦点立刻 blur；不 preventDefault，避免干扰 swf2js 的鼠标处理。
+        try {
+          var cv = getCanvas();
+          if (cv) {
+            cv.addEventListener('focus', function () { try { cv.blur(); } catch (e) {} });
+          }
+        } catch (e) { log('canvas focus guard error: ' + e); }
+        setModeFocus('start');
+      }
+    });
+  } catch (e) {
+    log('swf2js.load threw: ' + e);
+    setStatus('加载失败: ' + e);
   }
-  window.__bootTiming = { t0: t0, canvasAtMs: 0 };
-  timer = setInterval(check, 500);
-  check();
+  setTimeout(function () {
+    if (!loaded) { log('NOT LOADED after 30s'); setStatus('加载超时（30s）：请检查 game.swf / swf2js.js 是否随包'); }
+  }, 30000);
 })();
 </script>
 </body>

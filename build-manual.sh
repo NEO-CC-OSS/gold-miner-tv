@@ -85,7 +85,7 @@ if [ ! -f build-manual/debug.keystore ]; then
     -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
     -validity 10000 -dname "CN=GoldMinerTV Debug, O=Personal" -noprompt
 fi
-OUT="gold-miner-tv-webgl3-replay.apk"
+OUT="gold-miner-tv-webgl3-swf2js.apk"
 "$BT/apksigner" sign --ks build-manual/debug.keystore --ks-pass pass:android \
   --key-pass pass:android --out "$OUT" build-manual/aligned.apk
 "$BT/apksigner" verify "$OUT"

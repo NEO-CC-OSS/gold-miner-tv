@@ -1,0 +1,163 @@
+--- /home/hatch/workspace/swf2js-test/app/src/main/assets/swf2js.js	2026-12-09 13:11:23.901027519 +0000
++++ assets/swf2js.js	2026-12-10 03:02:44.164198756 +0000
+@@ -9976,6 +9976,20 @@
+         if (!movieClip.active) {
+             return undefined;
+         }
++        // --- PHASE-3 PATCH: reset() semantic guard, part 1 ---
++        // Mark this clip as executing ActionScript. MovieClip.reset() checks
++        // this flag and defers clearing variables until the handler returns
++        // (real Flash never wipes clip vars mid-handler; the frame jump
++        // takes effect on the next frame). Counter (not boolean) so nested
++        // executes on the same clip nest correctly.
++        movieClip.__asDepth = (movieClip.__asDepth || 0) + 1;
++        try {
++            if (typeof window !== 'undefined') {
++                try {
++                    if (!window.__guardStats) window.__guardStats = {resetSkipped: 0, resetDeferredCleared: 0, resetImmediate: 0, maxAsDepth: 0};
++                    if (movieClip.__asDepth > window.__guardStats.maxAsDepth) window.__guardStats.maxAsDepth = movieClip.__asDepth;
++                } catch (e0) {}
++            }
+         var stage = movieClip.getStage();
+         if (stage) {
+             _this.version = stage.getVersion();
+@@ -10312,6 +10326,22 @@
+             }
+             cIdx++;
+         }
++        } finally {
++            // --- PHASE-3 PATCH: reset() semantic guard, part 2 ---
++            // Outermost execute on this clip finished: run any variables
++            // clear that reset() deferred while the handler was running, so
++            // the deferred reset still cleans up (no leak).
++            movieClip.__asDepth--;
++            if (movieClip.__asDepth === 0 && movieClip.__varsPendingClear) {
++                movieClip.variables = {};
++                movieClip.__varsPendingClear = false;
++                if (typeof window !== 'undefined') {
++                    try {
++                        if (window.__guardStats) window.__guardStats.resetDeferredCleared++;
++                    } catch (e9) {}
++                }
++            }
++        }
+     };
+ 
+     /**
+@@ -22042,6 +22072,50 @@
+     {
+         var _this = this;
+         var targetMc = arguments[0];
++        // --- EXP-D PATCH (2026-12-10): string-path hitTest fix + logging, NO LATCH ---
++        // Game calls box.hitTest("_root.Tn.ob.box"). Resolve string paths via
++        // getDisplayObject; on failure keep original behaviour (false).
++        // Unlike EXP-A, EVERY call returns its real AABB result (no one-shot latch).
++        var __origArg = targetMc;
++        var __resolvedName = null;
++        if (typeof targetMc === 'string') {
++            try {
++                var __r = _this.getDisplayObject(targetMc);
++                if (__r instanceof MovieClip) {
++                    targetMc = __r;
++                    __resolvedName = (typeof targetMc.getName === 'function') ? targetMc.getName() : String(targetMc);
++                }
++            } catch (e) {}
++        }
++        // Logger: cap window.__hitLog at 500 entries, keep a total counter.
++        // rootFrame is best-effort (may be null if __movie not ready).
++        var __logHit = function (hookB, tgtB, aabbHit, retVal) {
++            try {
++                if (typeof window === 'undefined') return;
++                if (!window.__hitLog) window.__hitLog = [];
++                if (typeof window.__hitTotal !== 'number') window.__hitTotal = 0;
++                window.__hitTotal++;
++                var __rf = null;
++                try {
++                    if (window.__movie) {
++                        __rf = (typeof window.__movie._currentframe !== 'undefined') ? window.__movie._currentframe
++                            : (window.__movie.getCurrentFrame ? window.__movie.getCurrentFrame() : null);
++                    }
++                } catch (e2) {}
++                window.__hitLog.push({
++                    t: Date.now(),
++                    arg: (typeof __origArg === 'string') ? __origArg : String(__origArg),
++                    resolved: __resolvedName,
++                    hookBounds: hookB,
++                    targetBounds: tgtB,
++                    aabb: aabbHit,
++                    ret: retVal,
++                    rootFrame: __rf
++                });
++                if (window.__hitLog.length > 2000) window.__hitLog.shift(); // PHASE-3: cap 500->2000 so a true is not evicted before the first poll reads it (run 1 lost TRUE #2);
++            } catch (e3) {}
++        };
++
+         var x = 0;
+         var y = 0;
+         var bool = false;
+@@ -22050,6 +22124,7 @@
+             y = arguments[1];
+             bool = arguments[2];
+             if (!x || !y) {
++                __logHit(null, null, false, false);
+                 return false;
+             }
+         }
+@@ -22066,7 +22141,24 @@
+             var txMin = targetBounds.xMin;
+             var tyMax = targetBounds.yMax;
+             var tyMin = targetBounds.yMin;
+-            return (txMax > xMin && tyMax > yMin && xMax > txMin && yMax > tyMin);
++            // --- EXP-D PATCH: return the real AABB result on EVERY call
++            // (no latch). Log every true to console: if the page freezes,
++            // page.evaluate can no longer read __hitLog, so console is the
++            // only channel that carries the true's context out. ---
++            var __hit = (txMax > xMin && tyMax > yMin && xMax > txMin && yMax > tyMin);
++            var __ret = __hit;
++            if (__hit) {
++                try {
++                    if (typeof window.__hitTrueCount !== 'number') window.__hitTrueCount = 0;
++                    window.__hitTrueCount++;
++                    console.log('[EXP-D] TRUE #' + window.__hitTrueCount + ' hitTest: ' + __origArg + ' resolved=' + __resolvedName
++                        + ' hook=[' + xMin.toFixed(1) + ',' + xMax.toFixed(1) + 'x' + yMin.toFixed(1) + ',' + yMax.toFixed(1) + ']'
++                        + ' tgt=[' + txMin.toFixed(1) + ',' + txMax.toFixed(1) + 'x' + tyMin.toFixed(1) + ',' + tyMax.toFixed(1) + ']');
++                } catch (e4) {}
++            }
++            __logHit({xMin: xMin, xMax: xMax, yMin: yMin, yMax: yMax},
++                     {xMin: txMin, xMax: txMax, yMin: tyMin, yMax: tyMax}, __hit, __ret);
++            return __ret;
+         } else {
+             if (x >= xMin && x <= xMax && y >= yMin && y <= yMax) {
+                 if (bool) {
+@@ -22971,7 +23063,30 @@
+         _this.setCurrentFrame(1);
+         _this.clear();
+         _this.initParams();
+-        _this.variables = {};
++        // --- PHASE-3 PATCH: reset() semantic guard, part 3 ---
++        // If this clip is in the middle of executing ActionScript (e.g. its
++        // own enterFrame handler called gotoAndPlay, which synchronously
++        // reset()s it via setNextFrame's tag diff), do NOT wipe its
++        // variables now: the running handler may still read them (the grab
++        // loop's `x` lives here; wiping it mid-loop turns x into NaN and the
++        // while(things >= x) loop never exits). Defer the clear to the end
++        // of the outermost ActionScript.execute on this clip (see part 2).
++        if (_this.__asDepth) {
++            _this.__varsPendingClear = true;
++            if (typeof window !== 'undefined') {
++                try {
++                    if (!window.__guardStats) window.__guardStats = {resetSkipped: 0, resetDeferredCleared: 0, resetImmediate: 0, maxAsDepth: 0};
++                    window.__guardStats.resetSkipped++;
++                } catch (e8) {}
++            }
++        } else {
++            _this.variables = {};
++            if (typeof window !== 'undefined') {
++                try {
++                    if (window.__guardStats) window.__guardStats.resetImmediate++;
++                } catch (e7) {}
++            }
++        }
+     };
+ 
+     /**
